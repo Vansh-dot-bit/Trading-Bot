@@ -18,6 +18,7 @@ import logging
 import logging.handlers
 import math
 import threading
+import queue
 import difflib
 import smtplib
 import ssl
@@ -157,8 +158,6 @@ class GmailNotifier:
         self.gmail_app_password = gmail_app_password
         self.recipient_emails = recipient_emails
         self.enabled = enabled
-        self._last_sr_alert: Dict[str, str] = {}
-        self._last_rejection_alert: Dict[str, str] = {}
         self._consecutive_failures = 0
         self._disabled_until: float = 0.0
         self._max_consecutive_failures = 5
@@ -422,7 +421,9 @@ SuperTrend : Monitoring post-entry"""
         entry = trade.get("entry", 0)
         is_profit = pnl_usd > 0
         emoji = "\u2705" if is_profit else "\u274C"
-        pnl_text = f"+${pnl_usd:.2f}" if is_profit else f"-${abs(pnl_usd):.2f}"
+        pnl_text = (f"+${pnl_usd:.2f}" if pnl_usd > 0 else
+                    (f"-${abs(pnl_usd):.2f}" if pnl_usd < 0 else "$0.00 (flat / not tracked)"))
+        result_label = "PROFIT" if pnl_usd > 0 else ("LOSS" if pnl_usd < 0 else "FLAT / NOT TRACKED")
         subject = f"[CLOSED] {emoji} {symbol} - {pnl_text} - {close_reason}"
 
         body = f"""TRADE CLOSED
@@ -434,12 +435,12 @@ Close Reason: {close_reason}
 TRADE DETAILS
 -----------------------------
 Entry       : {smart_fmt(entry)}
-Exit Price  : {trade.get('exit_price', entry)}
+Exit Price  : {smart_fmt(trade.get('exit_price') or entry)}
 
 RESULT
 -----------------------------
 Realized PnL: {pnl_text}
-Result      : {'PROFIT' if is_profit else 'LOSS'}"""
+Result      : {result_label}"""
 
         self._dispatch_async(subject, body)
         return True
@@ -567,118 +568,6 @@ MONITORED SYMBOLS ({len(symbols)})
         body += "\n\nStartup digest only. Subsequent alerts are sent only for new events/candles."
         self._dispatch_async(subject, body)
         return True
-
-    def send_sr_level_event(self, symbol: str, event_type: str, level_data: dict,
-                             all_supports: List[dict], all_resistances: List[dict]) -> bool:
-        if not self.enabled:
-            return False
-
-        event_key = f"{symbol}_{event_type}_{level_data.get('price', 0):.10f}"
-        if self._last_sr_alert.get(event_key) == event_type:
-            return False
-
-        self._last_sr_alert[event_key] = event_type
-
-        if len(self._last_sr_alert) > 100:
-            keys = list(self._last_sr_alert.keys())
-            for k in keys[:-100]:
-                del self._last_sr_alert[k]
-
-        if event_type == "NEW":
-            event_emoji = "NEW"
-            event_desc = "NEW SUPPORT/RESISTANCE LEVEL DETECTED"
-        elif event_type == "EXPIRED":
-            event_emoji = "EXPIRED"
-            event_desc = "SUPPORT/RESISTANCE LEVEL EXPIRED"
-        elif event_type == "REPLACED":
-            event_emoji = "REPLACED"
-            event_desc = "SUPPORT/RESISTANCE LEVEL REPLACED"
-        else:
-            return False
-
-        level_type = "SUPPORT" if "SUPPORT" in str(level_data.get("type", "")) else "RESISTANCE"
-        price = level_data.get("price", 0)
-        strength = level_data.get("strength", 1)
-        touches = level_data.get("touches", 0)
-        age = level_data.get("age", 0)
-        stars = "*" * strength
-
-        subject = f"[S/R-ALERT] {event_emoji} {symbol} - {level_type} {smart_fmt(price)} - {event_type}"
-
-        def format_level_list(levels: List[dict]) -> str:
-            if not levels:
-                return "  (none)"
-            sorted_levels = sorted(levels, key=lambda x: x.get("price", 0))
-            lines = []
-            for lv in sorted_levels:
-                lv_price = lv.get("price", 0)
-                lv_strength = lv.get("strength", 1)
-                lv_touches = lv.get("touches", 0)
-                lv_age = lv.get("age", 0)
-                lv_stars = "*" * lv_strength
-                lines.append(f"  - {smart_fmt(lv_price):>15}  {lv_stars:>5}  Touches: {lv_touches:>3}  Age: {lv_age:>3}")
-            return "\n".join(lines)
-
-        supports_display = all_supports[-50:] if len(all_supports) > 50 else all_supports
-        resistances_display = all_resistances[-50:] if len(all_resistances) > 50 else all_resistances
-
-        support_lines = format_level_list(supports_display)
-        resistance_lines = format_level_list(resistances_display)
-
-        total_supports = len(all_supports)
-        total_resistances = len(all_resistances)
-        truncated_s = " (showing last 50)" if len(all_supports) > 50 else ""
-        truncated_r = " (showing last 50)" if len(all_resistances) > 50 else ""
-
-        body = f"""S/R LEVEL EVENT
------------------------------
-Event       : {event_desc}
-Symbol      : {symbol}
-Time        : {datetime.now(timezone.utc).isoformat()}
-
-AFFECTED LEVEL
------------------------------
-Type        : {level_type}
-Price       : {smart_fmt(price)}
-Strength    : {stars} ({strength})
-Touches     : {touches}
-Age         : {age} candles"""
-
-        if event_type == "EXPIRED":
-            body += "\nReason      : Level aged out (max age reached)"
-        elif event_type == "REPLACED":
-            body += "\nReason      : Level was broken but confirmation failed\n            -> Immediate replacement at new level"
-            if "old_price" in level_data:
-                body += (
-                    f"\nOld Level   : {smart_fmt(level_data['old_price'])}"
-                    f"\nNew Level   : {smart_fmt(level_data['new_price'])}"
-                    f"\nBreak Candle: {level_data.get('candle_type', '')} at {smart_fmt(level_data.get('break_price', 0))}"
-                )
-
-        body += f"""
-
-CURRENT SUPPORT LEVELS{truncated_s} ({total_supports} total)
------------------------------
-{support_lines}
-
-CURRENT RESISTANCE LEVELS{truncated_r} ({total_resistances} total)
------------------------------
-{resistance_lines}
-
-LEGEND
------------------------------
-* = Strength (more * = stronger level)
-Touches = Number of times price has touched this level
-Age = Candles since level was created
-Max Age = {SR_MAX_LEVEL_AGE} candles base (extends +15 per strength level)"""
-
-        self._dispatch_async(subject, body)
-        return True
-
-    def send_sr_rejection(self, symbol: str, direction: str, level_price: float,
-                           breakout_close: float, confirm_close: float,
-                           rejection_reason: str, strategy: str = "S/R_BREAKOUT") -> bool:
-        return False
 
     def send_health_alert(self, issue_key: str, message: str, resolved: bool = False) -> bool:
         if not self.enabled:
@@ -812,6 +701,8 @@ class DeltaWebSocket:
         self._unhandled_type_counts: Dict[str, int] = {}
         self._unhandled_type_last_log: Dict[str, float] = {}
         self._first_message_logged = False
+        self._ever_connected = False
+        self._long_outage_notified = False
 
     def set_candle_callback(self, cb: callable) -> None:
         self._on_candle_callback = cb
@@ -876,6 +767,9 @@ class DeltaWebSocket:
     def get_state(self) -> str:
         return self._state.value
 
+    def is_thread_running(self) -> bool:
+        return bool(self._thread and self._thread.is_alive())
+
     def _get_channel_name(self, timeframe: str) -> str:
         return {
             "1m": "candlestick_1m", "5m": "candlestick_5m",
@@ -883,23 +777,16 @@ class DeltaWebSocket:
         }.get(timeframe, f"candlestick_{timeframe}")
 
     def _run_forever(self) -> None:
-        first_connect = True
+        # Never gives up. Every closed/failed connection goes through _reconnect(),
+        # which ALWAYS sleeps (capped exponential backoff) before the next attempt.
         while not self._should_stop.is_set():
             try:
                 self._connect()
-                if not self._should_stop.is_set() and self._state != WSState.STOPPED:
-                    if not first_connect and self._on_reconnect_callback:
-                        try:
-                            self._on_reconnect_callback()
-                        except Exception as e:
-                            _log_exc("WS", f"Reconnect callback error: {e}")
-                    first_connect = False
-                    self._reconnect()
             except Exception as e:
                 _log_exc("WS", f"Unexpected error in WS loop: {e}")
-                if not self._should_stop.is_set():
-                    first_connect = False
-                    self._reconnect()
+            if self._should_stop.is_set() or self._state == WSState.STOPPED:
+                break
+            self._reconnect()
 
     def _connect(self) -> None:
         self._state = WSState.CONNECTING
@@ -917,23 +804,22 @@ class DeltaWebSocket:
         )
 
     def _reconnect(self) -> None:
-        if self._reconnect_attempts >= self.config.max_reconnect_attempts:
-            self._state = WSState.DISCONNECTED
+        self._reconnect_attempts += 1
+        self._state = WSState.RECONNECTING
+        if (self._reconnect_attempts > self.config.max_reconnect_attempts
+                and not self._long_outage_notified):
+            self._long_outage_notified = True
             _log("error", "WS",
-                 f"Max reconnect attempts ({self.config.max_reconnect_attempts}) reached - "
-                 f"giving up automatic reconnect. Live candle feed is DOWN until manually restarted "
-                 f"or until TradingBot's watchdog force-reconnects with a fresh instance.")
+                 f"{self.config.max_reconnect_attempts} reconnect attempts failed - live candle "
+                 f"feed is DOWN. Will KEEP retrying every {self.config.reconnect_max_delay}s "
+                 f"until the connection returns.")
             if self._on_disconnected_callback:
                 try:
                     self._on_disconnected_callback()
                 except Exception as e:
                     _log_exc("WS", f"Disconnected callback error: {e}")
-            return
-        self._reconnect_attempts += 1
-        self._state = WSState.RECONNECTING
         _log("warning", "WS",
-             f"Reconnecting in {self._reconnect_delay}s "
-             f"(attempt {self._reconnect_attempts}/{self.config.max_reconnect_attempts})")
+             f"Reconnecting in {self._reconnect_delay}s (attempt {self._reconnect_attempts})")
         for _ in range(self._reconnect_delay):
             if self._should_stop.is_set():
                 return
@@ -945,8 +831,11 @@ class DeltaWebSocket:
 
     def _on_open(self, ws) -> None:
         self._state = WSState.CONNECTED
+        is_reconnect = self._ever_connected
+        self._ever_connected = True
         self._reconnect_attempts = 0
         self._reconnect_delay = self.config.reconnect_base_delay
+        self._long_outage_notified = False
         _log("info", "WS", f"CONNECTED to {self.config.url}")
         with self._subscription_lock:
             for channel, symbols in self._subscriptions.items():
@@ -957,6 +846,19 @@ class DeltaWebSocket:
                 self._on_connected_callback()
             except Exception as e:
                 _log_exc("WS", f"Connected callback error: {e}")
+        # Backfill runs AFTER the socket is back (and in its own thread so the
+        # WS receive loop is never blocked by slow REST calls).
+        if is_reconnect and self._on_reconnect_callback:
+            threading.Thread(
+                target=self._run_reconnect_callback, daemon=True, name="WSReconnectBackfill"
+            ).start()
+
+    def _run_reconnect_callback(self) -> None:
+        try:
+            if self._on_reconnect_callback:
+                self._on_reconnect_callback()
+        except Exception as e:
+            _log_exc("WS", f"Reconnect callback error: {e}")
 
     def _send_subscription(self, channel: str, symbols: List[str]) -> None:
         if not self._ws:
@@ -1157,14 +1059,10 @@ RSI_MIN_CANDLES = RSI_PERIOD + 1
 FILL_POLL_INTERVAL = 0.5
 FILL_POLL_TIMEOUT = 15
 
-DOJI_BODY_RATIO_MAX = 0.20
-
 TP_RR_RATIO = 2.0
 TP_MAX_PCT = 0.05
 DAILY_LOSS_LIMIT_PCT = 0.05
 
-MIN_ENGULF_BODY_PCT = 0.30
-RANGE_BREAK_LOOKBACK = 7
 VOL_EXP_LOOKBACK = 21
 VOL_EXP_TOLERANCE = 0.002   # CHANGED: 0.30% -> 0.20%
 
@@ -1204,6 +1102,7 @@ WS_UPDATE_STALE_SECONDS = 180
 CANDLE_CLOSE_GRACE_SECONDS = 90
 SYMBOL_ERROR_RESET_THRESHOLD = 3
 STALE_RECOVERY_COOLDOWN = 300
+WS_DOWN_REBUILD_SECONDS = 300   # WS down this long -> watchdog rebuilds the socket
 RECOVERY_SETTLE_SECONDS = 3
 STARTUP_WS_CONNECT_TIMEOUT = 30
 STARTUP_SUBSCRIBE_CONFIRM_TIMEOUT = 20
@@ -1600,13 +1499,6 @@ def is_bearish(c: dict) -> bool:
     return c["close"] < c["open"]
 
 
-def is_doji(c: dict, body_ratio_max: float = DOJI_BODY_RATIO_MAX) -> bool:
-    r = candle_range(c)
-    if r <= 0:
-        return False
-    return (candle_body(c) / r) <= body_ratio_max
-
-
 # ================================================================
 #  13a. SHORT STRATEGIES
 # ================================================================
@@ -1634,82 +1526,6 @@ def check_short_signal_strategy_1(candles: List[dict]) -> Tuple[bool, Optional[d
     _log("info", "STRATEGY_1_SHORT",
          f"Signal close {signal['close']} < bullish low {bullish_c['low']}")
     return True, sc, "STRATEGY_1_SHORT"
-
-
-def check_short_signal_strategy_5(candles: List[dict]) -> Tuple[bool, Optional[dict], str]:
-    if len(candles) < 5:
-        return False, None, ""
-
-    signal_c = candles[-2]
-    doji_c = candles[-3]
-    bullish_2 = candles[-4]
-    bullish_1 = candles[-5]
-
-    if not is_bullish(bullish_1):
-        return False, None, ""
-    if not is_bullish(bullish_2):
-        return False, None, ""
-    if bullish_2["close"] <= bullish_1["close"]:
-        return False, None, ""
-    if not is_doji(doji_c):
-        return False, None, ""
-    if not is_bearish(signal_c):
-        return False, None, ""
-    if signal_c["close"] >= doji_c["low"]:
-        return False, None, ""
-
-    result = signal_c.copy()
-    result["doji_low"] = doji_c["low"]
-    result["pattern_high"] = doji_c["high"]
-
-    _log("info", "BEARISH_DOJI",
-         f"Bullish breakout: C2 close {smart_fmt(bullish_2['close'])} > C1 close {smart_fmt(bullish_1['close'])} | "
-         f"Doji (body ratio: {candle_body(doji_c) / candle_range(doji_c) * 100:.1f}%) -> Bearish confirmation: "
-         f"Signal close {smart_fmt(signal_c['close'])} < doji low {smart_fmt(doji_c['low'])}")
-    return True, result, "BEARISH_DOJI"
-
-
-def check_short_signal_range_break(candles: List[dict]) -> Tuple[bool, Optional[dict], str]:
-    lookback = RANGE_BREAK_LOOKBACK
-    if len(candles) < lookback + 3:
-        return False, None, ""
-
-    confirm_candle = candles[-2]
-    break_candle = candles[-3]
-    range_candles = candles[-(lookback + 3):-3]
-    if len(range_candles) != lookback:
-        return False, None, ""
-
-    range_high = max(c["high"] for c in range_candles)
-    range_low = min(c["low"] for c in range_candles)
-    range_size = range_high - range_low
-
-    if range_size <= 0:
-        return False, None, ""
-
-    if break_candle["close"] >= range_low:
-        return False, None, ""
-    if not is_bearish(confirm_candle):
-        return False, None, ""
-    if confirm_candle["close"] >= break_candle["close"]:
-        return False, None, ""
-
-    range_bodies = [candle_body(c) for c in range_candles]
-    avg_range_body = sum(range_bodies) / len(range_bodies)
-    breakout_body = candle_body(break_candle)
-
-    if breakout_body <= 0 or avg_range_body > 0.5 * breakout_body:
-        return False, None, ""
-
-    confirm_candle_copy = confirm_candle.copy()
-    confirm_candle_copy["pattern_high"] = break_candle["high"]
-
-    _log("info", "RANGE_BREAK_SHORT",
-         f"Range {smart_fmt(range_low)} - {smart_fmt(range_high)} | "
-         f"Break close {smart_fmt(break_candle['close'])} < range low | "
-         f"Confirm close {smart_fmt(confirm_candle['close'])} < break close | "
-         f"AvgRangeBody={smart_fmt(avg_range_body)} <= 50% BreakBody={smart_fmt(0.5 * breakout_body)}")
-    return True, confirm_candle_copy, "RANGE_BREAK_SHORT"
 
 
 def check_short_signal_vol_expansion(candles: List[dict]) -> Tuple[bool, Optional[dict], str]:
@@ -1775,24 +1591,25 @@ def check_short_signal_vol_expansion(candles: List[dict]) -> Tuple[bool, Optiona
 
 
 def check_short_signal_support_resistance_manager(candles: List[dict], sr_manager: 'SRLevelManager') -> Tuple[bool, Optional[dict], str]:
+    """Support breakdown: break candle closes below support, confirmation candle
+    closes lower still. Candidates include supports that the break candle itself
+    just pushed across price (they are reclassified to resistance right after the
+    break candle closes, so SRLevelManager remembers them for one candle)."""
     if len(candles) < 4:
         return False, None, ""
 
     confirm_candle = candles[-2]
     break_candle = candles[-3]
 
-    with sr_manager._lock:
-        valid_supports = [l for l in sr_manager.support_levels
-                           if l["strength"] >= sr_manager.min_strength]
-
-    if not valid_supports:
+    candidates = sr_manager.get_breakout_candidates("SUPPORT", break_candle["time"])
+    if not candidates:
         return False, None, ""
 
-    valid_supports_sorted = sorted(valid_supports, key=lambda x: x["price"], reverse=True)
+    candidates.sort(key=lambda x: x["price"], reverse=True)
 
     current_price = candles[-1]["close"]
 
-    for level_dict in valid_supports_sorted:
+    for level_dict in candidates:
         support = level_dict["price"]
 
         if abs(support - current_price) > current_price * 0.50:
@@ -1810,17 +1627,17 @@ def check_short_signal_support_resistance_manager(candles: List[dict], sr_manage
         signal_candle = confirm_candle.copy()
         signal_candle["pattern_high"] = confirm_candle["high"]
         signal_candle["breakout_level"] = support
-        signal_candle["level_strength"] = level_dict["strength"]
-        signal_candle["level_touches"] = level_dict["touches"]
+        signal_candle["level_strength"] = level_dict.get("strength", 1)
+        signal_candle["level_touches"] = level_dict.get("touches", 0)
         signal_candle["break_candle_close"] = break_candle["close"]
         signal_candle["confirmation_close"] = confirm_candle["close"]
 
-        stars = "*" * level_dict["strength"]
+        stars = "*" * level_dict.get("strength", 1)
 
         _log("info", "SUPPORT_BREAKDOWN_SHORT",
              f"SHORT: Support {smart_fmt(support)} broken (break close {smart_fmt(break_candle['close'])}) "
              f"CONFIRMED by bearish candle close {smart_fmt(confirm_candle['close'])} < break close "
-             f"(Strength: {stars}, {level_dict['touches']} touches) -> TRADE IMMEDIATE")
+             f"(Strength: {stars}, {level_dict.get('touches', 0)} touches) -> TRADE IMMEDIATE")
 
         return True, signal_candle, "SUPPORT_BREAKDOWN_SHORT"
 
@@ -1891,82 +1708,6 @@ def check_long_signal_strategy_1(candles: List[dict]) -> Tuple[bool, Optional[di
     return True, sc, "STRATEGY_1_LONG"
 
 
-def check_long_signal_strategy_5(candles: List[dict]) -> Tuple[bool, Optional[dict], str]:
-    if len(candles) < 5:
-        return False, None, ""
-
-    signal_c = candles[-2]
-    doji_c = candles[-3]
-    bearish_2 = candles[-4]
-    bearish_1 = candles[-5]
-
-    if not is_bearish(bearish_1):
-        return False, None, ""
-    if not is_bearish(bearish_2):
-        return False, None, ""
-    if bearish_2["close"] >= bearish_1["close"]:
-        return False, None, ""
-    if not is_doji(doji_c):
-        return False, None, ""
-    if not is_bullish(signal_c):
-        return False, None, ""
-    if signal_c["close"] <= doji_c["high"]:
-        return False, None, ""
-
-    result = signal_c.copy()
-    result["doji_high"] = doji_c["high"]
-    result["pattern_low"] = doji_c["low"]
-
-    _log("info", "BULLISH_DOJI",
-         f"Bearish breakout: C2 close {smart_fmt(bearish_2['close'])} < C1 close {smart_fmt(bearish_1['close'])} | "
-         f"Doji (body ratio: {candle_body(doji_c) / candle_range(doji_c) * 100:.1f}%) -> Bullish confirmation: "
-         f"Signal close {smart_fmt(signal_c['close'])} > doji high {smart_fmt(doji_c['high'])}")
-    return True, result, "BULLISH_DOJI"
-
-
-def check_long_signal_range_break(candles: List[dict]) -> Tuple[bool, Optional[dict], str]:
-    lookback = RANGE_BREAK_LOOKBACK
-    if len(candles) < lookback + 3:
-        return False, None, ""
-
-    confirm_candle = candles[-2]
-    break_candle = candles[-3]
-    range_candles = candles[-(lookback + 3):-3]
-    if len(range_candles) != lookback:
-        return False, None, ""
-
-    range_high = max(c["high"] for c in range_candles)
-    range_low = min(c["low"] for c in range_candles)
-    range_size = range_high - range_low
-
-    if range_size <= 0:
-        return False, None, ""
-
-    if break_candle["close"] <= range_high:
-        return False, None, ""
-    if not is_bullish(confirm_candle):
-        return False, None, ""
-    if confirm_candle["close"] <= break_candle["close"]:
-        return False, None, ""
-
-    range_bodies = [candle_body(c) for c in range_candles]
-    avg_range_body = sum(range_bodies) / len(range_bodies)
-    breakout_body = candle_body(break_candle)
-
-    if breakout_body <= 0 or avg_range_body > 0.5 * breakout_body:
-        return False, None, ""
-
-    confirm_candle_copy = confirm_candle.copy()
-    confirm_candle_copy["pattern_low"] = break_candle["low"]
-
-    _log("info", "RANGE_BREAK_LONG",
-         f"Range {smart_fmt(range_low)} - {smart_fmt(range_high)} | "
-         f"Break close {break_candle['close']} > range high | "
-         f"Confirm close {confirm_candle['close']} > break close | "
-         f"AvgRangeBody={smart_fmt(avg_range_body)} <= 50% BreakBody={smart_fmt(0.5 * breakout_body)}")
-    return True, confirm_candle_copy, "RANGE_BREAK_LONG"
-
-
 def check_long_signal_vol_expansion(candles: List[dict]) -> Tuple[bool, Optional[dict], str]:
     """
     Volume Expansion LONG — UPDATED:
@@ -2030,24 +1771,23 @@ def check_long_signal_vol_expansion(candles: List[dict]) -> Tuple[bool, Optional
 
 
 def check_long_signal_support_resistance_manager(candles: List[dict], sr_manager: 'SRLevelManager') -> Tuple[bool, Optional[dict], str]:
+    """Resistance breakout: break candle closes above resistance, confirmation
+    candle closes higher still (see the short version for the reclassify note)."""
     if len(candles) < 4:
         return False, None, ""
 
     confirm_candle = candles[-2]
     break_candle = candles[-3]
 
-    with sr_manager._lock:
-        valid_resistances = [l for l in sr_manager.resistance_levels
-                              if l["strength"] >= sr_manager.min_strength]
-
-    if not valid_resistances:
+    candidates = sr_manager.get_breakout_candidates("RESISTANCE", break_candle["time"])
+    if not candidates:
         return False, None, ""
 
-    valid_resistances_sorted = sorted(valid_resistances, key=lambda x: x["price"])
+    candidates.sort(key=lambda x: x["price"])
 
     current_price = candles[-1]["close"]
 
-    for level_dict in valid_resistances_sorted:
+    for level_dict in candidates:
         resistance = level_dict["price"]
 
         if abs(resistance - current_price) > current_price * 0.50:
@@ -2065,17 +1805,17 @@ def check_long_signal_support_resistance_manager(candles: List[dict], sr_manager
         signal_candle = confirm_candle.copy()
         signal_candle["pattern_low"] = confirm_candle["low"]
         signal_candle["breakout_level"] = resistance
-        signal_candle["level_strength"] = level_dict["strength"]
-        signal_candle["level_touches"] = level_dict["touches"]
+        signal_candle["level_strength"] = level_dict.get("strength", 1)
+        signal_candle["level_touches"] = level_dict.get("touches", 0)
         signal_candle["break_candle_close"] = break_candle["close"]
         signal_candle["confirmation_close"] = confirm_candle["close"]
 
-        stars = "*" * level_dict["strength"]
+        stars = "*" * level_dict.get("strength", 1)
 
         _log("info", "RESISTANCE_BREAKOUT_LONG",
              f"LONG: Resistance {smart_fmt(resistance)} broken (break close {smart_fmt(break_candle['close'])}) "
              f"CONFIRMED by bullish candle close {smart_fmt(confirm_candle['close'])} > break close "
-             f"(Strength: {stars}, {level_dict['touches']} touches) -> TRADE IMMEDIATE")
+             f"(Strength: {stars}, {level_dict.get('touches', 0)} touches) -> TRADE IMMEDIATE")
 
         return True, signal_candle, "RESISTANCE_BREAKOUT_LONG"
 
@@ -2118,85 +1858,8 @@ def check_long_signal_support_false_breakout(candles: List[dict], sr_manager: 'S
 
 
 # ================================================================
-#  13c. ENGULFING STRATEGIES
+#  13c. (removed: unused Doji / Engulfing / Range-Break strategies)
 # ================================================================
-
-def check_short_signal_bearish_engulfing(candles: List[dict]) -> Tuple[bool, Optional[dict], str]:
-    if len(candles) < 4:
-        return False, None, ""
-
-    confirm_candle = candles[-2]
-    signal = candles[-3]
-    prev = candles[-4]
-
-    if not is_bullish(prev):
-        return False, None, ""
-    if not is_bearish(signal):
-        return False, None, ""
-    if signal["open"] <= prev["close"] or signal["close"] >= prev["open"]:
-        return False, None, ""
-
-    signal_body = candle_body(signal)
-    signal_range = candle_range(signal)
-
-    if signal_range <= 0 or (signal_body / signal_range) < MIN_ENGULF_BODY_PCT:
-        return False, None, ""
-
-    if not is_bearish(confirm_candle):
-        return False, None, ""
-    if confirm_candle["close"] >= signal["close"]:
-        return False, None, ""
-
-    signal_candle = confirm_candle.copy()
-    signal_candle["pattern_high"] = signal["high"]
-    signal_candle["engulfing_close"] = signal["close"]
-    signal_candle["confirmation_close"] = confirm_candle["close"]
-
-    _log("info", "BEARISH_ENGULFING",
-         f"Bearish Engulfing + Confirmation: "
-         f"Engulf body {smart_fmt(signal_body)} (range ratio: {(signal_body / signal_range) * 100:.1f}%) | "
-         f"Engulf close {smart_fmt(signal['close'])} | "
-         f"Confirmation close {smart_fmt(confirm_candle['close'])} < Engulf close -> CONFIRMED")
-    return True, signal_candle, "BEARISH_ENGULFING"
-
-
-def check_long_signal_bullish_engulfing(candles: List[dict]) -> Tuple[bool, Optional[dict], str]:
-    if len(candles) < 4:
-        return False, None, ""
-
-    confirm_candle = candles[-2]
-    signal = candles[-3]
-    prev = candles[-4]
-
-    if not is_bearish(prev):
-        return False, None, ""
-    if not is_bullish(signal):
-        return False, None, ""
-    if signal["open"] >= prev["close"] or signal["close"] <= prev["open"]:
-        return False, None, ""
-
-    signal_body = candle_body(signal)
-    signal_range = candle_range(signal)
-
-    if signal_range <= 0 or (signal_body / signal_range) < MIN_ENGULF_BODY_PCT:
-        return False, None, ""
-
-    if not is_bullish(confirm_candle):
-        return False, None, ""
-    if confirm_candle["close"] <= signal["close"]:
-        return False, None, ""
-
-    signal_candle = confirm_candle.copy()
-    signal_candle["pattern_low"] = signal["low"]
-    signal_candle["engulfing_close"] = signal["close"]
-    signal_candle["confirmation_close"] = confirm_candle["close"]
-
-    _log("info", "BULLISH_ENGULFING",
-         f"Bullish Engulfing + Confirmation: "
-         f"Engulf body {smart_fmt(signal_body)} (range ratio: {(signal_body / signal_range) * 100:.1f}%) | "
-         f"Engulf close {smart_fmt(signal['close'])} | "
-         f"Confirmation close {smart_fmt(confirm_candle['close'])} > Engulf close -> CONFIRMED")
-    return True, signal_candle, "BULLISH_ENGULFING"
 
 
 # ================================================================
@@ -2233,53 +1896,10 @@ def check_short_signal_no_rsi(
             _log("info", "SIGNAL", f"[{symbol}] SHORT {strategy} | VOLUME EXPANSION ENABLED - CONFIRMED")
             return True, signal_candle, strategy, None
 
-    if len(candles) >= 4:
-        confirm_candle = candles[-2]
-        break_candle = candles[-3]
-
-        with sr_manager._lock:
-            valid_supports = [l for l in sr_manager.support_levels
-                               if l["strength"] >= sr_manager.min_strength]
-
-        if valid_supports:
-            support_found = False
-            for level_dict in valid_supports:
-                support = level_dict["price"]
-                current_price = candles[-1]["close"]
-
-                if abs(support - current_price) > current_price * 0.50:
-                    continue
-
-                support_found = True
-
-                if break_candle["close"] >= support:
-                    rejection_reason = f"Break candle close {smart_fmt(break_candle['close'])} did not close below Support {smart_fmt(support)}"
-                    _log("info", "S/R-REJECT", f"[{symbol}] SHORT S/R Breakdown: {rejection_reason}")
-                    continue
-
-                if not is_bearish(confirm_candle):
-                    rejection_reason = f"Confirmation candle is not Bearish (close={smart_fmt(confirm_candle['close'])}, open={smart_fmt(confirm_candle['open'])})"
-                    _log("info", "S/R-REJECT", f"[{symbol}] SHORT S/R Breakdown: {rejection_reason}")
-                    continue
-
-                if confirm_candle["close"] >= break_candle["close"]:
-                    rejection_reason = f"Confirmation close {smart_fmt(confirm_candle['close'])} not below break close {smart_fmt(break_candle['close'])}"
-                    _log("info", "S/R-REJECT", f"[{symbol}] SHORT S/R Breakdown: {rejection_reason}")
-                    continue
-
-                triggered, signal_candle, strategy = check_short_signal_support_resistance_manager(candles, sr_manager)
-                if triggered:
-                    _log("info", "SIGNAL", f"[{symbol}] SHORT {strategy} | NO RSI FILTER - CONFIRMED IMMEDIATE")
-                    return True, signal_candle, strategy, None
-
-                break
-
-            if not support_found:
-                rejection_reason = "No matching Support level found (strength >= 1)"
-                _log("info", "S/R-REJECT", f"[{symbol}] SHORT S/R Breakdown: {rejection_reason}")
-        else:
-            rejection_reason = "No valid Support levels available (strength >= 1 required)"
-            _log("info", "S/R-REJECT", f"[{symbol}] SHORT S/R Breakdown: {rejection_reason}")
+    triggered, signal_candle, strategy = check_short_signal_support_resistance_manager(candles, sr_manager)
+    if triggered:
+        _log("info", "SIGNAL", f"[{symbol}] SHORT {strategy} | NO RSI FILTER - CONFIRMED IMMEDIATE")
+        return True, signal_candle, strategy, None
 
     if enable_false_breakout and len(candles) >= 3:
         triggered, signal_candle, strategy = check_short_signal_resistance_false_breakout(candles, sr_manager)
@@ -2325,53 +1945,10 @@ def check_long_signal_no_rsi(
             _log("info", "SIGNAL", f"[{symbol}] LONG {strategy} | VOLUME EXPANSION ENABLED - CONFIRMED")
             return True, signal_candle, strategy, None
 
-    if len(candles) >= 4:
-        confirm_candle = candles[-2]
-        break_candle = candles[-3]
-
-        with sr_manager._lock:
-            valid_resistances = [l for l in sr_manager.resistance_levels
-                                  if l["strength"] >= sr_manager.min_strength]
-
-        if valid_resistances:
-            resistance_found = False
-            for level_dict in valid_resistances:
-                resistance = level_dict["price"]
-                current_price = candles[-1]["close"]
-
-                if abs(resistance - current_price) > current_price * 0.50:
-                    continue
-
-                resistance_found = True
-
-                if break_candle["close"] <= resistance:
-                    rejection_reason = f"Break candle close {smart_fmt(break_candle['close'])} did not close above Resistance {smart_fmt(resistance)}"
-                    _log("info", "S/R-REJECT", f"[{symbol}] LONG S/R Breakout: {rejection_reason}")
-                    continue
-
-                if not is_bullish(confirm_candle):
-                    rejection_reason = f"Confirmation candle is not Bullish (close={smart_fmt(confirm_candle['close'])}, open={smart_fmt(confirm_candle['open'])})"
-                    _log("info", "S/R-REJECT", f"[{symbol}] LONG S/R Breakout: {rejection_reason}")
-                    continue
-
-                if confirm_candle["close"] <= break_candle["close"]:
-                    rejection_reason = f"Confirmation close {smart_fmt(confirm_candle['close'])} not above break close {smart_fmt(break_candle['close'])}"
-                    _log("info", "S/R-REJECT", f"[{symbol}] LONG S/R Breakout: {rejection_reason}")
-                    continue
-
-                triggered, signal_candle, strategy = check_long_signal_support_resistance_manager(candles, sr_manager)
-                if triggered:
-                    _log("info", "SIGNAL", f"[{symbol}] LONG {strategy} | NO RSI FILTER - CONFIRMED IMMEDIATE")
-                    return True, signal_candle, strategy, None
-
-                break
-
-            if not resistance_found:
-                rejection_reason = "No matching Resistance level found (strength >= 1)"
-                _log("info", "S/R-REJECT", f"[{symbol}] LONG S/R Breakout: {rejection_reason}")
-        else:
-            rejection_reason = "No valid Resistance levels available (strength >= 1 required)"
-            _log("info", "S/R-REJECT", f"[{symbol}] LONG S/R Breakout: {rejection_reason}")
+    triggered, signal_candle, strategy = check_long_signal_support_resistance_manager(candles, sr_manager)
+    if triggered:
+        _log("info", "SIGNAL", f"[{symbol}] LONG {strategy} | NO RSI FILTER - CONFIRMED IMMEDIATE")
+        return True, signal_candle, strategy, None
 
     if enable_false_breakout and len(candles) >= 3:
         triggered, signal_candle, strategy = check_long_signal_support_false_breakout(candles, sr_manager)
@@ -2409,9 +1986,12 @@ class SRLevelManager:
         self.pending_swing_highs: List[float] = []
         self.pending_swing_lows: List[float] = []
 
-        self._processed_indices: set = set()
-        self._last_processed_index = -1
-        self._last_strength_index = -1
+        # Progress markers are candle timestamps (seconds), NOT list positions, so they
+        # stay valid when the candle deque rolls over at maxlen.
+        self._last_processed_time = 0
+        self._last_strength_time = 0
+        # Levels the latest closed candle just crossed (see get_breakout_candidates).
+        self.recent_breaks: List[Dict] = []
 
         self._lock = threading.RLock()
 
@@ -2441,7 +2021,56 @@ class SRLevelManager:
 
         _log("info", "S/R", f"[{self.symbol}] FINAL | S: {s_str} | R: {r_str}")
 
-    def _reclassify_levels_by_price(self, current_price: float) -> None:
+    def _remember_break(self, from_type: str, level: dict,
+                        break_time: Optional[int], prev_close: Optional[float]) -> None:
+        """Remember a level that the latest closed candle genuinely crossed."""
+        if break_time is None or prev_close is None:
+            return
+        price = level["price"]
+        if from_type == "RESISTANCE":
+            crossed = prev_close <= price      # was below/at it, closed above it now
+        else:
+            crossed = prev_close >= price      # was above/at it, closed below it now
+        if not crossed:
+            return
+        self.recent_breaks.append({
+            "price": price,
+            "from_type": from_type,
+            "strength": level.get("strength", 1),
+            "touches": level.get("touches", 1),
+            "break_time": int(break_time),
+            "age": 0,
+        })
+
+    def _age_recent_breaks(self) -> None:
+        for b in self.recent_breaks:
+            b["age"] += 1
+        self.recent_breaks = [b for b in self.recent_breaks if b["age"] <= 3]
+
+    def get_breakout_candidates(self, from_type: str, break_time: int) -> List[Dict]:
+        """Levels the breakout strategies may test for a break candle opened at break_time.
+
+        = currently active levels of that type
+        + levels that this very break candle pushed across price (they are moved to
+          the opposite list immediately after it closes - without this memory the
+          breakout strategies could never see them on the confirmation candle).
+        """
+        with self._lock:
+            base = self.resistance_levels if from_type == "RESISTANCE" else self.support_levels
+            out = [dict(l) for l in base if l.get("strength", 1) >= self.min_strength]
+            for b in self.recent_breaks:
+                if (b["from_type"] == from_type and b["break_time"] == break_time
+                        and b["strength"] >= self.min_strength):
+                    if not any(abs(o["price"] - b["price"]) < 1e-12 for o in out):
+                        out.append({"price": b["price"], "strength": b["strength"],
+                                    "touches": b["touches"], "type": from_type})
+            return out
+
+    def _reclassify_levels_by_price(self, current_price: float,
+                                     break_time: Optional[int] = None,
+                                     prev_close: Optional[float] = None) -> None:
+        """Move levels to the correct side of price. With break_time/prev_close
+        (live updates only) crossed levels are also remembered in recent_breaks."""
         with self._lock:
             reclassified = []
 
@@ -2454,6 +2083,7 @@ class SRLevelManager:
                     self.support_levels.append(level_copy)
                     self._log_reclassified_level("RESISTANCE", "SUPPORT", price, current_price)
                     reclassified.append(level_copy)
+                    self._remember_break("RESISTANCE", level, break_time, prev_close)
                 else:
                     new_resistances.append(level)
             self.resistance_levels = new_resistances
@@ -2467,6 +2097,7 @@ class SRLevelManager:
                     self.resistance_levels.append(level_copy)
                     self._log_reclassified_level("SUPPORT", "RESISTANCE", price, current_price)
                     reclassified.append(level_copy)
+                    self._remember_break("SUPPORT", level, break_time, prev_close)
                 else:
                     new_supports.append(level)
             self.support_levels = new_supports
@@ -2476,34 +2107,18 @@ class SRLevelManager:
             if reclassified:
                 self._progress_log(f"Reclassified {len(reclassified)} levels based on price {smart_fmt(current_price)}")
 
-    def _deduplicate_levels(self) -> None:
-        unique_supports = {}
-        for level in self.support_levels:
+    def _dedupe_one_side(self, levels: List[Dict]) -> List[Dict]:
+        kept: List[Dict] = []
+        for level in sorted(levels, key=lambda l: l.get("strength", 1), reverse=True):
             price = level["price"]
-            found = False
-            for existing in list(unique_supports.values()):
-                if abs(existing["price"] - price) / max(price, 1) < self.merge_threshold:
-                    if level.get("strength", 1) > existing.get("strength", 1):
-                        unique_supports[id(level)] = level
-                    found = True
-                    break
-            if not found:
-                unique_supports[id(level)] = level
-        self.support_levels = list(unique_supports.values())
+            if any(abs(k["price"] - price) / max(abs(price), 1e-12) < self.merge_threshold for k in kept):
+                continue
+            kept.append(level)
+        return kept
 
-        unique_resistances = {}
-        for level in self.resistance_levels:
-            price = level["price"]
-            found = False
-            for existing in list(unique_resistances.values()):
-                if abs(existing["price"] - price) / max(price, 1) < self.merge_threshold:
-                    if level.get("strength", 1) > existing.get("strength", 1):
-                        unique_resistances[id(level)] = level
-                    found = True
-                    break
-            if not found:
-                unique_resistances[id(level)] = level
-        self.resistance_levels = list(unique_resistances.values())
+    def _deduplicate_levels(self) -> None:
+        self.support_levels = self._dedupe_one_side(self.support_levels)
+        self.resistance_levels = self._dedupe_one_side(self.resistance_levels)
 
     def _merge_levels(self, levels: List[Dict], level_type: str) -> List[Dict]:
         if not levels:
@@ -2656,7 +2271,30 @@ class SRLevelManager:
 
         return working
 
+    def _consolidate_levels(self, candles: List[dict], break_time: Optional[int] = None,
+                            prev_close: Optional[float] = None) -> None:
+        """merge -> reclassify -> final proximity filter (shared by init and live)."""
+        self.resistance_levels = self._merge_levels(self.resistance_levels, "RESISTANCE")
+        self.support_levels = self._merge_levels(self.support_levels, "SUPPORT")
+
+        current_price = candles[-1]["close"] if candles else 0
+        if current_price > 0:
+            self._reclassify_levels_by_price(current_price, break_time=break_time, prev_close=prev_close)
+
+        before_r = len(self.resistance_levels)
+        before_s = len(self.support_levels)
+        self.resistance_levels = self._apply_final_proximity_filter(self.resistance_levels, "RESISTANCE")
+        self.support_levels = self._apply_final_proximity_filter(self.support_levels, "SUPPORT")
+        if before_r != len(self.resistance_levels) or before_s != len(self.support_levels):
+            self._progress_log(
+                f"Proximity filter | RESISTANCE: {before_r}->{len(self.resistance_levels)} | "
+                f"SUPPORT: {before_s}->{len(self.support_levels)}"
+            )
+        self._log_final_levels()
+
     def update_levels(self, candles: List[dict], initializing: bool = False) -> None:
+        """Progress is tracked by candle TIMESTAMP, not list position. (The old
+        index-based tracking froze forever once the 500-candle deque was full.)"""
         if len(candles) < self.lookback:
             self._progress_log(f"Not enough candles: {len(candles)} < {self.lookback}")
             return
@@ -2665,91 +2303,44 @@ class SRLevelManager:
             if initializing:
                 self._progress_log(f"INITIAL SCAN STARTED | Candles={len(candles)}")
                 self._reset_all_levels()
-                self._processed_indices.clear()
-                self._last_processed_index = -1
-                self._last_strength_index = -1
+                self._last_processed_time = 0
+                self._last_strength_time = 0
+                self.recent_breaks.clear()
 
                 self._run_initial_scan(candles)
 
-                for i in range(len(candles)):
-                    self._processed_indices.add(i)
-                self._last_processed_index = len(candles) - 1
-
-                self.resistance_levels = self._merge_levels(self.resistance_levels, "RESISTANCE")
-                self.support_levels = self._merge_levels(self.support_levels, "SUPPORT")
-
-                current_price = candles[-1]["close"] if candles else 0
-                if current_price > 0:
-                    self._reclassify_levels_by_price(current_price)
-
-                self._progress_log(f"Final proximity filter | Threshold={self.min_distance_percent}%")
-                before_r = len(self.resistance_levels)
-                before_s = len(self.support_levels)
-
-                self.resistance_levels = self._apply_final_proximity_filter(self.resistance_levels, "RESISTANCE")
-                self.support_levels = self._apply_final_proximity_filter(self.support_levels, "SUPPORT")
-
-                after_r = len(self.resistance_levels)
-                after_s = len(self.support_levels)
-
-                if before_r != after_r:
-                    self._progress_log(f"RESISTANCE filtered: {before_r} → {after_r}")
-                if before_s != after_s:
-                    self._progress_log(f"SUPPORT filtered: {before_s} → {after_s}")
-
-                self._log_final_levels()
+                self._last_processed_time = int(candles[-1]["time"])
+                self._consolidate_levels(candles)
             else:
-                current_idx = len(candles) - 1
-
-                unprocessed = []
-                for i in range(self._last_processed_index + 1, current_idx + 1):
-                    if i not in self._processed_indices:
-                        unprocessed.append(i)
-
-                if not unprocessed:
+                last_time = self._last_processed_time
+                new_positions = [i for i, c in enumerate(candles) if c["time"] > last_time]
+                if not new_positions:
                     self._progress_log("No new candles to process")
                     return
 
-                self._progress_log(f"LIVE INCREMENTAL UPDATE | New Candles={len(unprocessed)} | Range={unprocessed[0]}→{unprocessed[-1]}")
+                self._progress_log(
+                    f"LIVE INCREMENTAL UPDATE | New Candles={len(new_positions)} | "
+                    f"t={candles[new_positions[0]]['time']}->{candles[new_positions[-1]]['time']}"
+                )
 
-                for idx in unprocessed:
-                    # A swing at candidate_idx is only confirmed once five candles
-                    # to its right have closed. The newly closed candle is idx.
-                    candidate_idx = idx - SR_SWING_SENSITIVITY
-                    if candidate_idx >= SR_SWING_SENSITIVITY:
-                        context_start = candidate_idx - SR_SWING_SENSITIVITY
-                        context_end = candidate_idx + SR_SWING_SENSITIVITY + 1
-                        context = candles[context_start:context_end]
-                        self._process_candle_at_index(candidate_idx, context, candles)
+                for pos in new_positions:
+                    # A swing is confirmed only after SR_SWING_SENSITIVITY candles to its
+                    # right have closed; the newly closed candle is `pos`.
+                    candidate = pos - SR_SWING_SENSITIVITY
+                    if candidate >= SR_SWING_SENSITIVITY:
+                        context = candles[candidate - SR_SWING_SENSITIVITY: candidate + SR_SWING_SENSITIVITY + 1]
+                        self._process_candle_at_index(int(candles[candidate]["time"]), context, candles)
 
-                    self._processed_indices.add(idx)
-                    self._last_processed_index = max(self._last_processed_index, idx)
+                self._last_processed_time = int(candles[-1]["time"])
 
                 self._age_levels()
+                self._age_recent_breaks()
+                self._update_level_strength(candles)
 
-                if candles:
-                    self._update_level_strength(candles)
-
-                self.resistance_levels = self._merge_levels(self.resistance_levels, "RESISTANCE")
-                self.support_levels = self._merge_levels(self.support_levels, "SUPPORT")
-
-                current_price = candles[-1]["close"] if candles else 0
-                if current_price > 0:
-                    self._reclassify_levels_by_price(current_price)
-
-                before_r = len(self.resistance_levels)
-                before_s = len(self.support_levels)
-
-                self.resistance_levels = self._apply_final_proximity_filter(self.resistance_levels, "RESISTANCE")
-                self.support_levels = self._apply_final_proximity_filter(self.support_levels, "SUPPORT")
-
-                after_r = len(self.resistance_levels)
-                after_s = len(self.support_levels)
-
-                if before_r != after_r or before_s != after_s:
-                    self._progress_log(f"Live update filtered | RESISTANCE: {before_r}→{after_r} | SUPPORT: {before_s}→{after_s}")
-
-                self._log_final_levels()
+                prev_close = candles[-2]["close"] if len(candles) >= 2 else None
+                self._consolidate_levels(
+                    candles, break_time=int(candles[-1]["time"]), prev_close=prev_close
+                )
 
     def _reset_all_levels(self) -> None:
         self.resistance_levels.clear()
@@ -2778,7 +2369,7 @@ class SRLevelManager:
                         "strength": 1,
                         "touches": 1,
                         "type": "RESISTANCE",
-                        "index": i,
+                        "index": int(candles[i]["time"]),
                         "_touch_active": False,
                         "_touch_counted": False
                     }
@@ -2801,7 +2392,7 @@ class SRLevelManager:
                         "strength": 1,
                         "touches": 1,
                         "type": "SUPPORT",
-                        "index": i,
+                        "index": int(candles[i]["time"]),
                         "_touch_active": False,
                         "_touch_counted": False
                     }
@@ -2885,13 +2476,13 @@ class SRLevelManager:
         A candle must overlap the level's 0.2% zone. Resistance rejection means
         the candle closes below resistance; support rejection means it closes
         above support. Consecutive candles in one uninterrupted test count only
-        once. Each candle index is processed once to avoid duplicate strength.
+        once. Each candle (identified by its timestamp) is processed once.
         """
         if not candles:
             return
 
-        start_idx = max(0, self._last_strength_index + 1)
-        if start_idx >= len(candles):
+        new_candles = [c for c in candles if c["time"] > self._last_strength_time]
+        if not new_candles:
             return
 
         levels = [
@@ -2899,16 +2490,17 @@ class SRLevelManager:
             (self.support_levels, "SUPPORT"),
         ]
 
-        for candle_idx in range(start_idx, len(candles)):
-            candle = candles[candle_idx]
+        for candle in new_candles:
+            candle_time = candle["time"]
             candle_high = candle["high"]
             candle_low = candle["low"]
             candle_close = candle["close"]
 
             for level_list, level_type in levels:
                 for level in level_list:
-                    # Do not count tests that occurred before this swing formed.
-                    if candle_idx <= level.get("index", -1):
+                    # level["index"] holds the swing candle's timestamp. Do not count
+                    # tests that occurred before this swing formed.
+                    if candle_time <= level.get("index", -1):
                         continue
 
                     level_price = level["price"]
@@ -2923,8 +2515,6 @@ class SRLevelManager:
                         level["_touch_counted"] = False
                         continue
 
-                    # A rejection can occur on any candle within this same
-                    # continuous test, but the test contributes at most once.
                     if level.get("_touch_counted", False):
                         continue
 
@@ -2944,7 +2534,7 @@ class SRLevelManager:
                             f"{'*' * level['strength']} (touches={level['touches']})"
                         )
 
-        self._last_strength_index = len(candles) - 1
+        self._last_strength_time = int(candles[-1]["time"])
 
     def _age_levels(self) -> List[Dict]:
         expired_levels = []
@@ -2973,95 +2563,6 @@ class SRLevelManager:
 
         return expired_levels
 
-    def _check_broken_levels(self, candles: List[dict], initializing: bool = False) -> None:
-        if len(candles) < 3:
-            return
-
-        break_candle = candles[-3] if len(candles) >= 3 else None
-        confirm_candle = candles[-2] if len(candles) >= 2 else None
-
-        if not break_candle or not confirm_candle:
-            return
-
-        for i, level in enumerate(self.resistance_levels):
-            resistance_price = level["price"]
-            if break_candle["close"] > resistance_price:
-                confirm_failed = (
-                    not is_bullish(confirm_candle) or
-                    confirm_candle["close"] <= break_candle["close"]
-                )
-                if confirm_failed:
-                    old_resistance = self.resistance_levels.pop(i)
-                    new_price = break_candle["high"]
-                    new_level = {
-                        "price": new_price,
-                        "age": 0,
-                        "strength": max(1, old_resistance.get("strength", 1)),
-                        "touches": old_resistance.get("touches", 0) + 1,
-                        "type": "RESISTANCE",
-                        "old_price": old_resistance["price"],
-                        "new_price": new_price,
-                        "break_price": break_candle["close"],
-                        "candle_type": "BREAKOUT"
-                    }
-                    self.resistance_levels.append(new_level)
-                    _log("info", f"S/R [{self.symbol}]",
-                         f"RESISTANCE REPLACED: {smart_fmt(old_resistance['price'])} -> {smart_fmt(new_price)}")
-                    if self.notifier and not initializing:
-                        self.notifier.send_sr_level_event(
-                            symbol=self.symbol,
-                            event_type="REPLACED",
-                            level_data=new_level,
-                            all_supports=self.support_levels,
-                            all_resistances=self.resistance_levels
-                        )
-                    break
-
-        for i, level in enumerate(self.support_levels):
-            support_price = level["price"]
-            if break_candle["close"] < support_price:
-                confirm_failed = (
-                    not is_bearish(confirm_candle) or
-                    confirm_candle["close"] >= break_candle["close"]
-                )
-                if confirm_failed:
-                    old_support = self.support_levels.pop(i)
-                    new_price = break_candle["low"]
-                    new_level = {
-                        "price": new_price,
-                        "age": 0,
-                        "strength": max(1, old_support.get("strength", 1)),
-                        "touches": old_support.get("touches", 0) + 1,
-                        "type": "SUPPORT",
-                        "old_price": old_support["price"],
-                        "new_price": new_price,
-                        "break_price": break_candle["close"],
-                        "candle_type": "BREAKDOWN"
-                    }
-                    self.support_levels.append(new_level)
-                    _log("info", f"S/R [{self.symbol}]",
-                         f"SUPPORT REPLACED: {smart_fmt(old_support['price'])} -> {smart_fmt(new_price)}")
-                    if self.notifier and not initializing:
-                        self.notifier.send_sr_level_event(
-                            symbol=self.symbol,
-                            event_type="REPLACED",
-                            level_data=new_level,
-                            all_supports=self.support_levels,
-                            all_resistances=self.resistance_levels
-                        )
-                    break
-
-    def get_relevant_levels(self, current_price: float) -> Tuple[List[Dict], List[Dict]]:
-        with self._lock:
-            price_range = current_price * 0.10
-            supports = [l for l in self.support_levels
-                        if abs(l["price"] - current_price) <= price_range
-                        and l["strength"] >= self.min_strength]
-            resistances = [l for l in self.resistance_levels
-                           if abs(l["price"] - current_price) <= price_range
-                           and l["strength"] >= self.min_strength]
-            return supports, resistances
-
     def get_levels_near_price(self, current_price: float, tolerance: float = 0.02) -> Tuple[List[Dict], List[Dict]]:
         with self._lock:
             threshold = current_price * tolerance
@@ -3079,8 +2580,9 @@ class SRLevelManager:
             self.support_levels.clear()
             self.pending_swing_highs.clear()
             self.pending_swing_lows.clear()
-            self._processed_indices.clear()
-            self._last_processed_index = -1
+            self._last_processed_time = 0
+            self._last_strength_time = 0
+            self.recent_breaks.clear()
             _log("info", f"S/R [{self.symbol}]", "Levels reset")
 
 
@@ -3579,6 +3081,11 @@ Z_LOOKBACK = 200
 Z_ENTRY_THRESHOLD = 6.0
 Z_MEAN_EXIT_BAND = 0.25
 Z_HARD_STOP = 11.0
+# Price stop distance (in sigma, measured from the ENTRY price, fixed at entry):
+#   (Z_HARD_STOP - |Z at entry|) clamped to [Z_STOP_MIN_SIGMA, Z_STOP_MAX_SIGMA].
+# Set Z_STOP_MAX_SIGMA = 99 to get the old (very wide) distance back.
+Z_STOP_MIN_SIGMA = 1.0
+Z_STOP_MAX_SIGMA = 3.0
 Z_RSI_UPPER = RSI_OVERBOUGHT  # Same upper RSI threshold as main RSI strategies
 Z_RSI_LOWER = RSI_OVERSOLD    # Same lower RSI threshold as main RSI strategies
 Z_RSI_OVERSOLD_BLOCK = 24.0   # No RSI-based LONG entries below this level
@@ -3603,10 +3110,16 @@ def calculate_price_zscore(candles: List[dict], lookback: int = Z_LOOKBACK) -> O
     z = (latest - mean) / std
     if not math.isfinite(z):
         return None
+    # Price-based stop, FIXED at entry from the entry-time mean/std.
+    # Distance beyond the entry price is (Z_HARD_STOP - |Z|) sigma, clamped to
+    # [Z_STOP_MIN_SIGMA, Z_STOP_MAX_SIGMA]. The exit logic compares the candle
+    # CLOSE with this price; it no longer re-computes Z (Z saturates near ~14).
+    dist_sigma = min(max(Z_HARD_STOP - abs(z), Z_STOP_MIN_SIGMA), Z_STOP_MAX_SIGMA)
     return {"timestamp": int(window[-1]["time"]), "close": latest,
             "mean": mean, "std": std, "z": z,
-            "stop_high": mean + Z_HARD_STOP * std,
-            "stop_low": mean - Z_HARD_STOP * std, "count": len(closes)}
+            "stop_high": latest + dist_sigma * std,
+            "stop_low": latest - dist_sigma * std,
+            "stop_sigma": dist_sigma, "count": len(closes)}
 
 
 # ================================================================
@@ -3701,6 +3214,15 @@ class TradingBot:
 
         self._symbol_error_counts: Dict[str, int] = {}
 
+        # --- threading additions: per-symbol candle workers, locks, WS watchdog state ---
+        self._candle_queues: Dict[str, "queue.Queue"] = {}
+        self._worker_threads: Dict[str, threading.Thread] = {}
+        self._workers_stop = threading.Event()
+        self._symbol_proc_locks: Dict[str, threading.RLock] = {}
+        self._backfill_running: set = set()
+        self._backfill_flag_lock = threading.Lock()
+        self._ws_down_since: Optional[float] = None
+
         self._recovery_state_lock = threading.Lock()
         self._recovery_in_progress = False
         self._last_recovery_attempt: float = 0.0
@@ -3785,6 +3307,7 @@ class TradingBot:
             )
 
     def _check_pending_false_breakout(self, symbol: str, price_candle: dict,
+                                      allow_entry: bool = True,
                                       closed_candle: bool = False) -> bool:
         """Mark -> validate 3 closes -> wait 3 closes -> retest -> normal entry flow."""
         if not self.enable_false_breakout or not closed_candle:
@@ -3896,6 +3419,8 @@ class TradingBot:
 
                 if not item.get("armed"):
                     continue
+                if not allow_entry:
+                    continue
                 if (symbol in self.active_trades or self.daily_loss_tracker.is_limit_reached()
                         or self._post_exit_cooldown.get(symbol, 0) > 0):
                     continue
@@ -3945,6 +3470,15 @@ class TradingBot:
                 _log_exc("LOG-CALLBACK", f"on_log_callback raised: {e}")
 
     def _close_trade(self, symbol: str, trade: dict, reason: str,
+                      exit_price: Optional[float] = None) -> None:
+        # Atomically claim the close so two threads can never close the same trade twice.
+        with self._trade_lock:
+            if self.active_trades.get(symbol) is not trade or trade.get("_closing"):
+                return
+            trade["_closing"] = True
+        self._close_trade_impl(symbol, trade, reason, exit_price)
+
+    def _close_trade_impl(self, symbol: str, trade: dict, reason: str,
                       exit_price: Optional[float] = None) -> None:
         try:
             entry = trade["entry"]
@@ -4089,7 +3623,7 @@ class TradingBot:
                     else:
                         trade_copy = trade.copy()
                         trade_copy["symbol"] = symbol
-                        self.notifier.send_trade_closed(trade_copy, reason, abs(trade_pnl))
+                        self.notifier.send_trade_closed(trade_copy, reason, trade_pnl)
                 except Exception as e:
                     _log_exc("TRADE-CLOSE", f"Notifier error while closing {symbol} (trade still closed correctly): {e}")
         except Exception as e:
@@ -4302,6 +3836,7 @@ class TradingBot:
 
         self._start_time = time.time()
 
+        self._start_candle_workers()
         self._log("info", "STARTUP", "STEP  9/15: Initializing WebSocket manager...")
         self.ws_manager = DeltaWebSocket()
         self._wire_ws_callbacks(self.ws_manager)
@@ -4357,6 +3892,7 @@ class TradingBot:
 
     def stop(self) -> None:
         self.running = False
+        self._workers_stop.set()
         self._watchdog_stop.set()
         if self._watchdog_thread and self._watchdog_thread.is_alive():
             self._watchdog_thread.join(timeout=5.0)
@@ -4512,6 +4048,66 @@ class TradingBot:
         ws.set_reconnect_callback(self._on_ws_reconnect)
         ws.set_subscribed_callback(self._on_ws_subscribed)
 
+    # ----------------------------------------------------------------
+    #  Candle workers: the WebSocket thread only enqueues; real work
+    #  (strategy evaluation, orders, REST calls) runs on one worker per symbol.
+    # ----------------------------------------------------------------
+    def _start_candle_workers(self) -> None:
+        self._workers_stop.clear()
+        for sym in self.symbols:
+            if sym in self._candle_queues:
+                continue
+            q = queue.Queue()
+            self._candle_queues[sym] = q
+            t = threading.Thread(
+                target=self._symbol_worker, args=(sym, q), daemon=True,
+                name=f"CandleWorker-{sym}",
+            )
+            self._worker_threads[sym] = t
+            t.start()
+        self._log("info", "WORKER", f"Started {len(self.symbols)} candle worker thread(s)")
+
+    def _symbol_worker(self, symbol: str, q) -> None:
+        while not self._workers_stop.is_set():
+            try:
+                candle = q.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            try:
+                self.process_candle(symbol, candle)
+            except Exception as e:
+                _log_exc("WORKER", f"[{symbol}] worker error (worker keeps running): {e}")
+
+    def _enqueue_candle(self, symbol: str, candle: dict) -> None:
+        q = self._candle_queues.get(symbol)
+        if q is None:
+            # Workers not started (should not happen) - fall back to inline processing.
+            self.process_candle(symbol, candle)
+            return
+        self.last_ws_update_time[symbol] = time.time()
+        q.put(candle)
+        depth = q.qsize()
+        if depth >= 200 and depth % 100 == 0:
+            self._log("warning", "WORKER", f"[{symbol}] candle queue depth={depth} - worker is falling behind")
+
+    def _schedule_backfill(self, symbol: str, reason: str) -> None:
+        with self._backfill_flag_lock:
+            if symbol in self._backfill_running:
+                return
+            self._backfill_running.add(symbol)
+
+        def _run() -> None:
+            try:
+                self._log("warning", "BACKFILL", f"[{symbol}] background backfill started ({reason})")
+                self._backfill_symbol(symbol)
+            except Exception as e:
+                _log_exc("BACKFILL", f"[{symbol}] background backfill failed: {e}")
+            finally:
+                with self._backfill_flag_lock:
+                    self._backfill_running.discard(symbol)
+
+        threading.Thread(target=_run, daemon=True, name=f"Backfill-{symbol}").start()
+
     def _on_ws_candle(self, symbol: str, candle: dict) -> None:
         resolved: Optional[str] = None
         if symbol in self.candle_store:
@@ -4534,7 +4130,7 @@ class TradingBot:
                 if len(self._symbols_with_live_data) >= len(self.symbols):
                     self._first_live_data_event.set()
 
-        self.process_candle(resolved, candle)
+        self._enqueue_candle(resolved, candle)
 
     def _on_ws_connected(self) -> None:
         self._log("info", "WS", "WebSocket CONNECTED - live candle feed should now be active")
@@ -4545,7 +4141,7 @@ class TradingBot:
         self._ws_subscribed_event.set()
 
     def _on_ws_disconnected(self) -> None:
-        self._log("error", "WS", "WebSocket DISCONNECTED after max reconnect attempts - live candle feed is DOWN")
+        self._log("error", "WS", "WebSocket DISCONNECTED (max attempts reached) - live candle feed is DOWN; automatic retry continues and the watchdog will rebuild the socket if needed")
 
     def _on_ws_error(self, err) -> None:
         self._log("error", "WS", f"WebSocket error: {err}")
@@ -4655,6 +4251,7 @@ class TradingBot:
         same_time_update = False
         closed_for_processing: Optional[dict] = None
         new_forming: Optional[dict] = None
+        gap_detected = False
 
         with lock:
             last_closed_time = self._last_closed_time.get(symbol, 0)
@@ -4683,6 +4280,7 @@ class TradingBot:
                 self._log("debug", "PIPELINE", f"[{symbol}] Forming candle updated | t={normalized['time']} close={smart_fmt(normalized['close'])}")
             else:
                 closed_for_processing = forming
+                gap_detected = (normalized["time"] - forming["time"]) > self._tf.secs
                 new_forming = normalized
                 self._forming_candle[symbol] = normalized
                 self._log("info", "PIPELINE",
@@ -4695,8 +4293,17 @@ class TradingBot:
 
         if closed_for_processing is not None:
             self._process_closed_candle(symbol, closed_for_processing, new_forming, source="LIVE")
+            if gap_detected:
+                self._schedule_backfill(symbol, "candle gap detected in live feed")
 
     def _process_closed_candle(self, symbol: str, closed_candle: dict,
+                                new_forming_candle: dict, source: str = "LIVE") -> None:
+        # One closed candle per symbol is processed at a time (live worker vs backfill threads).
+        plock = self._symbol_proc_locks.setdefault(symbol, threading.RLock())
+        with plock:
+            self._process_closed_candle_locked(symbol, closed_candle, new_forming_candle, source)
+
+    def _process_closed_candle_locked(self, symbol: str, closed_candle: dict,
                                 new_forming_candle: dict, source: str = "LIVE") -> None:
         store = self.candle_store.get(symbol)
         if store is None:
@@ -4753,24 +4360,16 @@ class TradingBot:
                     trade = self.active_trades.get(symbol)
                     if trade and not trade.get("_reserved"):
                         st_mode = trade.get("st_mode", False)
-                        if (trade.get("strategy") == Z_STRATEGY_NAME and not st_mode
-                                and z_metrics is not None):
-                            z = float(z_metrics["z"])
-                            if abs(z) >= Z_HARD_STOP:
-                                self._log("warning", "Z-EXIT",
-                                          f"[{symbol}] mean-reversion hard Z-stop | Z={z:.4f}; closing trade.")
-                                self._close_trade(symbol, trade, "STOP_LOSS", exit_price=z_metrics["close"])
-                            elif abs(z) <= Z_MEAN_EXIT_BAND:
-                                self._log("info", "Z-EXIT",
-                                          f"[{symbol}] price returned to rolling mean | Z={z:.4f}; closing trade.")
-                                self._close_trade(symbol, trade, "TAKE_PROFIT", exit_price=z_metrics["close"])
+                        if trade.get("strategy") == Z_STRATEGY_NAME and not st_mode:
+                            self._check_zscore_trade_exit(symbol, trade, closed_candle, z_metrics)
                         elif not st_mode and trade.get("strategy") != Z_STRATEGY_NAME:
                             self._check_stop_loss_on_close(symbol, closed_candle)
 
             # Existing marked levels are monitored only on completed candles. A retest entry
             # is submitted immediately after the candle closes inside the configured zone.
             if self.enable_false_breakout:
-                self._check_pending_false_breakout(symbol, closed_candle, closed_candle=True)
+                self._check_pending_false_breakout(
+                    symbol, closed_candle, allow_entry=(source != "BACKFILL"), closed_candle=True)
 
             if symbol not in self.active_trades:
                 if self._post_exit_cooldown.get(symbol, 0) > 0:
@@ -4783,6 +4382,10 @@ class TradingBot:
                         f"still active ({self._post_exit_cooldown[symbol]} closed "
                         f"candle(s) remaining)."
                     )
+                elif source == "BACKFILL":
+                    self._log("info", "EVAL-SKIP",
+                              f"[{symbol}] strategy evaluation skipped: candle t={closed_candle['time']} "
+                              f"came from BACKFILL (historical) - never trade on stale signals.")
                 elif not self._pipeline_ready.is_set():
                     self._log("info", "EVAL-SKIP",
                               f"[{symbol}] strategy evaluation skipped: startup pipeline not yet "
@@ -4936,6 +4539,36 @@ class TradingBot:
         except Exception as e:
             _log_exc("TP-CHECK", f"[{symbol}] take-profit check failed (position left open, will retry next tick): {e}")
 
+    def _check_zscore_trade_exit(self, symbol: str, trade: dict, closed_candle: dict,
+                                  z_metrics: Optional[dict]) -> None:
+        """Mean-reversion exits.
+
+        1) STOP: real PRICE stop that was fixed at entry (stored in trade["stop_loss"]).
+           The old version re-computed Z every candle; Z saturates (max ~14 for a
+           200-bar window) so the old |Z|>=11 stop could practically never fire.
+        2) TARGET: price back near the rolling mean (|Z| <= Z_MEAN_EXIT_BAND).
+        """
+        try:
+            direction = trade.get("direction", "SHORT")
+            sl = float(trade.get("stop_loss") or 0.0)
+            close_price = float(closed_candle["close"])
+            stop_hit = sl > 0 and (
+                (direction == "SHORT" and close_price >= sl) or
+                (direction == "LONG" and close_price <= sl)
+            )
+            if stop_hit:
+                self._log("warning", "Z-EXIT",
+                          f"[{symbol}] mean-reversion PRICE STOP hit | close={smart_fmt(close_price)} "
+                          f"stop={smart_fmt(sl)} ({direction}); closing trade.")
+                self._close_trade(symbol, trade, "STOP_LOSS", exit_price=close_price)
+                return
+            if z_metrics is not None and abs(float(z_metrics["z"])) <= Z_MEAN_EXIT_BAND:
+                self._log("info", "Z-EXIT",
+                          f"[{symbol}] price returned to rolling mean | Z={float(z_metrics['z']):.4f}; closing trade.")
+                self._close_trade(symbol, trade, "TAKE_PROFIT", exit_price=z_metrics["close"])
+        except Exception as e:
+            _log_exc("Z-EXIT", f"[{symbol}] mean-reversion exit check failed (trade left open): {e}")
+
     def _check_stop_loss_on_close(self, symbol: str, closed_candle: dict) -> None:
         try:
             trade = self.active_trades.get(symbol)
@@ -5043,6 +4676,10 @@ class TradingBot:
                     "signal_timestamp": signal_candle.get("z_timestamp"),
                 }
                 self.signals.append(signal)
+                if not self.paper:
+                    # Reserve the slot inside this lock so two symbol workers can never
+                    # both pass the max-trades check.
+                    self.active_trades[symbol] = {"_reserved": True}
 
                 if self.paper:
                     self.active_trades[symbol] = {
@@ -5077,7 +4714,7 @@ class TradingBot:
             elif strategy_name in ("VOL_EXPANSION_SHORT", "VOL_EXPANSION_LONG"):
                 strategy_category = " [VOL EXPANSION + CONFIRMATION]"
             elif strategy_name in ("BEARISH_DOJI", "BULLISH_DOJI"):
-                strategy_category = f" [DOJI - body <= {DOJI_BODY_RATIO_MAX * 100:.0f}%]"
+                strategy_category = " [DOJI]"
 
             print()
             print(f"  [SIGNAL] {symbol}  {direction_arrow}  [{self.timeframe}] - {strategy_name}{strategy_category}")
@@ -5130,7 +4767,8 @@ class TradingBot:
     def _execute_trade(self, symbol: str, signal: dict) -> None:
         try:
             with self._trade_lock:
-                if symbol in self.active_trades:
+                existing = self.active_trades.get(symbol)
+                if existing is not None and not existing.get("_reserved"):
                     return
                 self.active_trades[symbol] = {"_reserved": True}
 
@@ -5349,6 +4987,27 @@ class TradingBot:
             )
 
         expected_secs = self._tf.secs
+
+        # --- WebSocket rebuild safeguard (fixes: watchdog never rebuilt a dead socket) ---
+        ws_thread_dead = bool(
+            self.ws_manager
+            and self.ws_manager.get_state() != "stopped"
+            and not self.ws_manager.is_thread_running()
+        )
+        if ws_down:
+            if self._ws_down_since is None:
+                self._ws_down_since = now
+            ws_down_for = now - self._ws_down_since
+        else:
+            self._ws_down_since = None
+            ws_down_for = 0.0
+        if ws_thread_dead or (ws_down and ws_down_for >= WS_DOWN_REBUILD_SECONDS):
+            self._log("error", "WATCHDOG",
+                      f"WebSocket {'thread is dead' if ws_thread_dead else f'down for {int(ws_down_for)}s'} "
+                      f"- forcing a fresh socket + backfill.")
+            self._trigger_stale_recovery(list(self.symbols))
+            if ws_down:
+                self._ws_down_since = now
 
         ws_stale_symbols: List[str] = []
         for sym in self.symbols:
@@ -5600,7 +5259,7 @@ class TradingBot:
         print(f"  LONG TRADES       : {'ENABLED' if self.enable_long else 'DISABLED'}")
         print(f"  Mean Reversion    : {'ENABLED' if self.enable_mean_reversion else 'DISABLED'} "
               f"(lookback={Z_LOOKBACK}, entry |Z| in [{Z_ENTRY_THRESHOLD}, {Z_HARD_STOP}), "
-              f"hard stop |Z|>={Z_HARD_STOP}, mean exit |Z|<={Z_MEAN_EXIT_BAND}, "
+              f"price stop {Z_STOP_MIN_SIGMA}-{Z_STOP_MAX_SIGMA} sigma beyond entry (fixed at entry), mean exit |Z|<={Z_MEAN_EXIT_BAND}, "
               f"RSI SHORT>={Z_RSI_UPPER}/LONG<={Z_RSI_LOWER}, ST mode after both confirm)")
         print(f"  RSI SHORT filter  : RSI(14) >= {RSI_OVERBOUGHT}")
         print(f"  RSI LONG  filter  : {Z_RSI_OVERSOLD_BLOCK} <= RSI(14) <= {RSI_OVERSOLD}")
@@ -5616,8 +5275,8 @@ class TradingBot:
         print(f"  S/R Reclassify    : ENABLED (fixes classification based on current price)")
         print(f"  S/R Min Distance  : ENABLED ({MIN_SR_DISTANCE_PERCENT}% minimum separation - runs ITERATIVELY)")
         print(f"  S/R Logging       : NEW → MERGED → RECLASSIFIED → FILTERED → FINAL (clean concise)")
-        print(f"  S/R Rejection Log : Detailed reasons (logs only - no email)")
-        print(f"  S/R Email Alerts  : REJECTION EMAILS DISABLED - all rejection details in logs only")
+        print(f"  S/R Breakout Mem  : broken levels are remembered for the confirmation candle")
+        print(f"  S/R Progress      : timestamp based (no freeze when the 500-candle store rolls over)")
         print(f"  Price Precision   : auto dp via smart_fmt() - supports micro-price alts")
         print(f"  GMAIL             : {'ENABLED' if self.notifier and self.notifier.enabled else 'DISABLED'} (non-blocking async send)")
         print(f"  Health Watchdog   : ENABLED (checks every {WATCHDOG_CHECK_INTERVAL // 60} min, "
@@ -5643,10 +5302,6 @@ class TradingBot:
         print(f"  External Flows    : DISABLED (no deposit/withdrawal tracking)")
         print(f"  Position Sizing   : contracts = int(coin_qty / user_lot_size); "
               f"rejects if contracts < 1 (no max(1,...) fallback)")
-        print(f"  Engulfing Logic   : Bullish Engulf -> Bullish Confirm (close > Engulf close) -> LONG")
-        print(f"                      Bearish Engulf -> Bearish Confirm (close < Engulf close) -> SHORT")
-        print(f"                      SL: Bullish=Engulf low | Bearish=Engulf high")
-        print(f"  Doji Body Max     : {DOJI_BODY_RATIO_MAX * 100:.0f}% of candle range (inclusive)")
         print(f"  Symbols ({len(self.symbols)}):")
         for sym in self.symbols:
             pid = self.product_map.get(sym, "???")
@@ -5984,7 +5639,7 @@ def main() -> None:
     print(f"  GMAIL             : {'ENABLED' if notifier and notifier.enabled else 'DISABLED'}")
     print(f"  Fed detector      : {'ENABLED' if fed_config.get('enabled') else 'DISABLED'}")
     print(f"  Tech index        : {'ENABLED' if tech_config.get('enabled') else 'DISABLED'}")
-    print(f"  Mean Reversion    : {'ENABLED' if enable_mean_reversion else 'DISABLED'} | lookback={Z_LOOKBACK} | entry |Z|>={Z_ENTRY_THRESHOLD} | mean exit |Z|<={Z_MEAN_EXIT_BAND} | hard stop |Z|>={Z_HARD_STOP} | RSI short>={Z_RSI_UPPER}, long<={Z_RSI_LOWER}")
+    print(f"  Mean Reversion    : {'ENABLED' if enable_mean_reversion else 'DISABLED'} | lookback={Z_LOOKBACK} | entry |Z|>={Z_ENTRY_THRESHOLD} | mean exit |Z|<={Z_MEAN_EXIT_BAND} | price stop {Z_STOP_MIN_SIGMA}-{Z_STOP_MAX_SIGMA} sigma (fixed at entry) | RSI short>={Z_RSI_UPPER}, long<={Z_RSI_LOWER}")
     print(f"  Post-Exit Cooldown: {POST_EXIT_COOLDOWN_CANDLES} closed candles per symbol")
     print(f"  PnL Source        : TRADE-ONLY (final_balance - balance_before_entry)")
     print(f"  PnL Calculation   : realized_pnl = final_balance - balance_before_entry")
