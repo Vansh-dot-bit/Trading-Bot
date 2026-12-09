@@ -88,6 +88,8 @@ def _log_exc(tag: str, msg: str) -> None:
 # ================================================================
 
 def smart_fmt(price: float) -> str:
+    if price is None:
+        return "N/A"
     if price == 0:
         return "0"
     abs_p = abs(price)
@@ -283,13 +285,13 @@ SuperTrend : Monitored post-entry"""
 
         if no_rsi:
             body += "\nRSI Filter : DISABLED"
-        if "breakout_level" in signal:
+        if signal.get("breakout_level") is not None:
             body += f"\nBreakout Lvl: {smart_fmt(signal['breakout_level'])}"
-        if "level_strength" in signal:
+        if signal.get("level_strength") is not None:
             body += f"\nLevel Strength: {signal['level_strength']}x"
-        if "reversal_candle_close" in signal:
+        if signal.get("reversal_candle_close") is not None:
             body += f"\nReversal Close: {smart_fmt(signal['reversal_candle_close'])}"
-        if "confirmation_close" in signal:
+        if signal.get("confirmation_close") is not None:
             body += f"\nConfirm Close: {smart_fmt(signal['confirmation_close'])}"
 
         self._dispatch_async(subject, body)
