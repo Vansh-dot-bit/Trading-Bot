@@ -1074,6 +1074,11 @@ SR_MAX_LEVEL_AGE = 100
 SR_MIN_STRENGTH = 1
 SR_PRICE_TOUCH_THRESHOLD = 0.002
 
+# NEW: near-price exclusion zone (+/-1.5% around the current market price).
+# Used only by SRLevelManager.get_levels_outside_near_price_zone().
+SR_NEAR_PRICE_LOWER_MULT = 0.985
+SR_NEAR_PRICE_UPPER_MULT = 1.015
+
 # Retest proximity as a fraction of the marked S/R level (0.002 = 0.20%).
 FALSE_BREAKOUT_PROXIMITY_PCT = 0.002
 FALSE_BREAKOUT_LEVEL_MAX_AGE_CANDLES = SR_MAX_LEVEL_AGE
@@ -1890,22 +1895,13 @@ def check_short_signal_no_rsi(
     enable_volume_expansion: bool = False,
     enable_false_breakout: bool = True
 ) -> Tuple[bool, Optional[dict], str, Optional[float]]:
+    # S/R breakout and false-breakout strategies are handled centrally by
+    # TradingBot._evaluate_sr_breakout_false_breakout() on each unique closed candle.
+    # Keep this dispatcher for the unrelated optional volume-expansion strategy.
     if enable_volume_expansion:
         triggered, signal_candle, strategy = check_short_signal_vol_expansion(candles)
         if triggered:
             _log("info", "SIGNAL", f"[{symbol}] SHORT {strategy} | VOLUME EXPANSION ENABLED - CONFIRMED")
-            return True, signal_candle, strategy, None
-
-    triggered, signal_candle, strategy = check_short_signal_support_resistance_manager(candles, sr_manager)
-    if triggered:
-        _log("info", "SIGNAL", f"[{symbol}] SHORT {strategy} | NO RSI FILTER - CONFIRMED IMMEDIATE")
-        return True, signal_candle, strategy, None
-
-    if enable_false_breakout and len(candles) >= 3:
-        triggered, signal_candle, strategy = check_short_signal_resistance_false_breakout(candles, sr_manager)
-        if triggered:
-            _log("info", "SIGNAL",
-                 f"[{symbol}] SHORT {strategy} | false-breakout level marked; awaiting live retest")
             return True, signal_candle, strategy, None
 
     return False, None, "", None
@@ -1939,22 +1935,13 @@ def check_long_signal_no_rsi(
     enable_volume_expansion: bool = False,
     enable_false_breakout: bool = True
 ) -> Tuple[bool, Optional[dict], str, Optional[float]]:
+    # S/R breakout and false-breakout strategies are handled centrally by
+    # TradingBot._evaluate_sr_breakout_false_breakout() on each unique closed candle.
+    # Keep this dispatcher for the unrelated optional volume-expansion strategy.
     if enable_volume_expansion:
         triggered, signal_candle, strategy = check_long_signal_vol_expansion(candles)
         if triggered:
             _log("info", "SIGNAL", f"[{symbol}] LONG {strategy} | VOLUME EXPANSION ENABLED - CONFIRMED")
-            return True, signal_candle, strategy, None
-
-    triggered, signal_candle, strategy = check_long_signal_support_resistance_manager(candles, sr_manager)
-    if triggered:
-        _log("info", "SIGNAL", f"[{symbol}] LONG {strategy} | NO RSI FILTER - CONFIRMED IMMEDIATE")
-        return True, signal_candle, strategy, None
-
-    if enable_false_breakout and len(candles) >= 3:
-        triggered, signal_candle, strategy = check_long_signal_support_false_breakout(candles, sr_manager)
-        if triggered:
-            _log("info", "SIGNAL",
-                 f"[{symbol}] LONG {strategy} | false-breakout level marked; awaiting live retest")
             return True, signal_candle, strategy, None
 
     return False, None, "", None
@@ -2574,6 +2561,29 @@ class SRLevelManager:
                            and l["strength"] >= self.min_strength]
             return supports, resistances
 
+    def get_levels_outside_near_price_zone(self, current_price: float) -> Tuple[List[Dict], List[Dict]]:
+        """Return (supports, resistances) lying strictly OUTSIDE the +/-1.5% band
+        around current_price, i.e. price < current*0.985 or price > current*1.015.
+
+        - Levels exactly on either boundary are excluded.
+        - The existing minimum-strength condition (self.min_strength) is preserved.
+        - Returns COPIES: stored support/resistance levels are never modified,
+          deleted or mutated by this method.
+        - Independent of get_levels_near_price() (the 2% false-breakout lookup) and
+          of any other relevance filter; nothing else calls this method.
+        """
+        if current_price is None or current_price <= 0:
+            return [], []
+        lower = current_price * SR_NEAR_PRICE_LOWER_MULT
+        upper = current_price * SR_NEAR_PRICE_UPPER_MULT
+        with self._lock:
+            def _outside(level: Dict) -> bool:
+                p = level["price"]
+                return (p < lower or p > upper) and level.get("strength", 1) >= self.min_strength
+            supports = [dict(l) for l in self.support_levels if _outside(l)]
+            resistances = [dict(l) for l in self.resistance_levels if _outside(l)]
+        return supports, resistances
+
     def reset(self) -> None:
         with self._lock:
             self.resistance_levels.clear()
@@ -3155,6 +3165,10 @@ class TradingBot:
         self._seen_false_breakout_levels: set = set()
         self._false_breakout_lock = threading.RLock()
 
+        # Pending breakout confirmation is independent for each symbol / S/R side / level.
+        self._pending_sr_breakouts: Dict[Tuple[str, str, str], dict] = {}
+        self._sr_breakout_lock = threading.RLock()
+
         self.user_lot_size = float(config.get("user_lot_size", 0.0))
         if self.user_lot_size <= 0:
             _log("error", "STARTUP",
@@ -3263,6 +3277,9 @@ class TradingBot:
                 "level": level, "marked_time": confirm_time,
                 "last_processed_candle_time": confirm_time,
                 "validation_count": 0, "validated": False,
+                # Close of the previous validation candle, tracked separately per pending
+                # setup (None until validation candle #1 has been accepted).
+                "prev_validation_close": None,
                 "post_validation_count": 0, "armed": False,
                 "pattern_low": float(signal_candle.get("pattern_low", signal_candle.get("low", level))),
                 "pattern_high": float(signal_candle.get("pattern_high", signal_candle.get("high", level))),
@@ -3274,17 +3291,295 @@ class TradingBot:
 
         self._log("info", "FALSE-BREAKOUT",
                   f"[{symbol}] {strategy_name}: marked {direction} level {smart_fmt(level)}; "
-                  "validation requires 3 consecutive closed candles beyond the level.")
+                  "progressive validation requires 3 consecutive closed candles: the 1st beyond the level, "
+                  f"each next one {'higher' if direction == 'LONG' else 'lower'} than the previous close.")
         if self.notifier:
             self.notifier.send_custom_alert(
                 f"[FALSE-BREAKOUT MARKED] {symbol} {direction} - {smart_fmt(level)}",
                 "FALSE-BREAKOUT LEVEL MARKED\n"
                 f"Symbol       : {symbol}\nStrategy     : {strategy_name}\n"
                 f"Direction    : {direction}\nMarked level : {smart_fmt(level)}\n"
-                f"Validation   : 3 consecutive candle closes {'above support' if direction == 'LONG' else 'below resistance'}\n"
+                f"Validation   : 3 consecutive candle closes - 1st {'above support' if direction == 'LONG' else 'below resistance'}, "
+                f"2nd {'higher' if direction == 'LONG' else 'lower'} than the 1st close, "
+                f"3rd {'higher' if direction == 'LONG' else 'lower'} than the 2nd close\n"
                 f"Retest zone  : {self.false_breakout_proximity_pct * 100:.3f}%\n\n"
                 "No trade is entered yet."
             )
+
+    def _evaluate_sr_breakout_false_breakout(
+        self, symbol: str, candle: dict,
+        allow_detection: bool = False, allow_entry: bool = False
+    ) -> bool:
+        """Process pending S/R breakouts and detect all four S/R setup types."""
+        try:
+            candle_time = int(candle.get("time", 0) or 0)
+            close = float(candle.get("close", 0.0))
+            high = float(candle.get("high", 0.0))
+            low = float(candle.get("low", 0.0))
+            if candle_time <= 0 or min(close, high, low) <= 0:
+                return False
+
+            handled = False
+            resolved_breakout_keys = set()
+
+            # Resolve pending breakout confirmations first. A setup can only use
+            # the next processed closed candle, and is consumed exactly once.
+            with self._sr_breakout_lock:
+                pending = [
+                    (key, dict(item))
+                    for key, item in self._pending_sr_breakouts.items()
+                    if item.get("symbol") == symbol
+                    and candle_time > int(item.get("detection_time", 0))
+                ]
+
+            for key, item in pending:
+                with self._sr_breakout_lock:
+                    current = self._pending_sr_breakouts.get(key)
+                    if current is None or candle_time <= int(current.get("detection_time", 0)):
+                        continue
+                    self._pending_sr_breakouts.pop(key, None)
+                    resolved_breakout_keys.add(key)
+
+                level = float(item["level"])
+                side = item["level_type"]
+                direction = item["direction"]
+                break_close = float(item.get("break_close", level))
+                confirmed = (
+                    close < break_close if side == "SUPPORT"
+                    else close > break_close
+                )
+
+                if not confirmed:
+                    reason = (
+                        f"next candle did not close below previous break candle close "
+                        f"{smart_fmt(break_close)}"
+                        if side == "SUPPORT" else
+                        f"next candle did not close above previous break candle close "
+                        f"{smart_fmt(break_close)}"
+                    )
+                    self._log("warning", "S/R-BREAKOUT",
+                              f"[{symbol}] cancelled {item['strategy']} at {smart_fmt(level)}: "
+                              f"{reason}; close={smart_fmt(close)}.")
+                    if self.notifier:
+                        self.notifier.send_custom_alert(
+                            f"[S/R BREAKOUT CANCELLED] {symbol} {direction} - {smart_fmt(level)}",
+                            f"BREAKOUT CONFIRMATION FAILED\nSymbol: {symbol}\n"
+                            f"Strategy: {item['strategy']}\nLevel: {smart_fmt(level)}\n"
+                            f"Break candle close: {smart_fmt(item['break_close'])}\n"
+                            f"Next candle close: {smart_fmt(close)}\nReason: {reason}"
+                        )
+                    continue
+
+                handled = True
+                self._log("info", "S/R-BREAKOUT",
+                          f"[{symbol}] {item['strategy']} confirmed at {smart_fmt(level)} "
+                          f"by next close {smart_fmt(close)}.")
+                if self.notifier:
+                    self.notifier.send_custom_alert(
+                        f"[S/R BREAKOUT CONFIRMED] {symbol} {direction} - {smart_fmt(level)}",
+                        f"BREAKOUT CONFIRMED\nSymbol: {symbol}\nStrategy: {item['strategy']}\n"
+                        f"Direction: {direction}\nLevel: {smart_fmt(level)}\n"
+                        f"Break candle close: {smart_fmt(item['break_close'])}\n"
+                        f"Confirmation close: {smart_fmt(close)}"
+                    )
+
+                direction_enabled = self.enable_short if direction == "SHORT" else self.enable_long
+                blocked_reason = None
+                if not allow_entry:
+                    blocked_reason = "live entry is not permitted for this candle/source or pipeline state"
+                elif not direction_enabled:
+                    blocked_reason = f"{direction} trading is disabled"
+                elif symbol in self.active_trades:
+                    blocked_reason = "an active trade already exists for this symbol"
+                elif self.daily_loss_tracker.is_limit_reached():
+                    blocked_reason = "daily loss limit is reached"
+                elif self._post_exit_cooldown.get(symbol, 0) > 0:
+                    blocked_reason = "post-exit cooldown is active"
+
+                if blocked_reason:
+                    self._log("warning", "S/R-BREAKOUT",
+                              f"[{symbol}] confirmed {item['strategy']} not submitted: {blocked_reason}.")
+                    if self.notifier:
+                        self.notifier.send_custom_alert(
+                            f"[S/R BREAKOUT NOT ENTERED] {symbol} {direction} - {smart_fmt(level)}",
+                            f"Breakout was confirmed but not submitted.\nSymbol: {symbol}\n"
+                            f"Strategy: {item['strategy']}\nLevel: {smart_fmt(level)}\n"
+                            f"Reason: {blocked_reason}"
+                        )
+                    continue
+
+                signal_candle = dict(candle)
+                signal_candle.update({
+                    "breakout_level": level,
+                    "level_strength": item.get("level_strength", 1),
+                    "level_touches": item.get("level_touches", 0),
+                    "break_candle_close": item.get("break_close"),
+                    "confirmation_close": close,
+                })
+                if direction == "SHORT":
+                    signal_candle["pattern_high"] = high
+                else:
+                    signal_candle["pattern_low"] = low
+
+                # Uses the existing sizing, wallet, position, order and safety flow.
+                self._on_signal(
+                    symbol, signal_candle, item["strategy"], None, direction, no_rsi=True
+                )
+
+            # Backfill may advance an already-pending confirmation, but must not
+            # create new historical setups that could later become live entries.
+            if not allow_detection or symbol in self.active_trades:
+                return handled
+
+            sr_manager = self.sr_managers.get(symbol)
+            if sr_manager is None:
+                return handled
+
+            # Read the manager's current classifications without changing its
+            # generation, strength, expiry, reclassification or persistence logic.
+            with sr_manager._lock:
+                supports = [
+                    dict(level) for level in sr_manager.support_levels
+                    if level.get("strength", 1) >= sr_manager.min_strength
+                ]
+                resistances = [
+                    dict(level) for level in sr_manager.resistance_levels
+                    if level.get("strength", 1) >= sr_manager.min_strength
+                ]
+
+            # Retain the existing breakout-candidate distance guard.
+            distance_limit = close * 0.50
+
+            # SUPPORT BREAKOUT -> SHORT: close strictly below support.
+            if self.enable_short:
+                for level_data in supports:
+                    level = float(level_data["price"])
+                    if abs(level - close) > distance_limit or close >= level:
+                        continue
+                    key = (symbol, "SUPPORT", f"{level:.10f}")
+                    if key in resolved_breakout_keys:
+                        continue
+                    false_key = (symbol, "SUPPORT_FALSE_BREAKOUT_REVERSAL_LONG",
+                                 f"{level:.10f}")
+                    with self._false_breakout_lock:
+                        false_pending = false_key in self._pending_false_breakouts
+                    with self._sr_breakout_lock:
+                        created = False
+                        if key not in self._pending_sr_breakouts and not false_pending:
+                            self._pending_sr_breakouts[key] = {
+                                "symbol": symbol, "level_type": "SUPPORT",
+                                "level": level, "direction": "SHORT",
+                                "strategy": "SUPPORT_BREAKDOWN_SHORT",
+                                "detection_time": candle_time, "break_close": close,
+                                "level_strength": level_data.get("strength", 1),
+                                "level_touches": level_data.get("touches", 0),
+                            }
+                            created = True
+                    if created:
+                        self._log("info", "S/R-BREAKOUT",
+                                  f"[{symbol}] support breakout pending at {smart_fmt(level)}; "
+                                  "awaiting the next closed candle below the break candle close.")
+                        if self.notifier:
+                            self.notifier.send_custom_alert(
+                                f"[S/R BREAKOUT PENDING] {symbol} SHORT - {smart_fmt(level)}",
+                                f"SUPPORT BREAKOUT PENDING\nSymbol: {symbol}\nLevel: {smart_fmt(level)}\n"
+                                f"Break close: {smart_fmt(close)}\n"
+                                "Required next candle: close below the previous break candle close.\nNo order placed."
+                            )
+
+            # SUPPORT FALSE BREAKOUT -> LONG: low below AND close above.
+            if self.enable_long and self.enable_false_breakout:
+                near_supports, _ = sr_manager.get_levels_near_price(low, tolerance=0.02)
+                for level_data in near_supports:
+                    level = float(level_data["price"])
+                    if not (low < level and close > level):
+                        continue
+                    breakout_key = (symbol, "SUPPORT", f"{level:.10f}")
+                    with self._sr_breakout_lock:
+                        breakout_pending = breakout_key in self._pending_sr_breakouts
+                    if breakout_pending:
+                        continue
+                    signal_candle = dict(candle)
+                    signal_candle.update({
+                        "pattern_low": low, "pattern_high": high,
+                        "breakout_level": level,
+                        "level_strength": level_data.get("strength", 1),
+                        "level_touches": level_data.get("touches", 0),
+                        "reversal_candle_close": close, "confirmation_close": close,
+                        "false_breakout_low": low,
+                    })
+                    self._register_false_breakout_level(
+                        symbol, signal_candle, "SUPPORT_FALSE_BREAKOUT_REVERSAL_LONG", "LONG"
+                    )
+                    handled = True
+
+            # RESISTANCE BREAKOUT -> LONG: close strictly above resistance.
+            if self.enable_long:
+                for level_data in resistances:
+                    level = float(level_data["price"])
+                    if abs(level - close) > distance_limit or close <= level:
+                        continue
+                    key = (symbol, "RESISTANCE", f"{level:.10f}")
+                    if key in resolved_breakout_keys:
+                        continue
+                    false_key = (symbol, "RESISTANCE_FALSE_BREAKOUT_REVERSAL_SHORT",
+                                 f"{level:.10f}")
+                    with self._false_breakout_lock:
+                        false_pending = false_key in self._pending_false_breakouts
+                    with self._sr_breakout_lock:
+                        created = False
+                        if key not in self._pending_sr_breakouts and not false_pending:
+                            self._pending_sr_breakouts[key] = {
+                                "symbol": symbol, "level_type": "RESISTANCE",
+                                "level": level, "direction": "LONG",
+                                "strategy": "RESISTANCE_BREAKOUT_LONG",
+                                "detection_time": candle_time, "break_close": close,
+                                "level_strength": level_data.get("strength", 1),
+                                "level_touches": level_data.get("touches", 0),
+                            }
+                            created = True
+                    if created:
+                        self._log("info", "S/R-BREAKOUT",
+                                  f"[{symbol}] resistance breakout pending at {smart_fmt(level)}; "
+                                  "awaiting the next closed candle above the break candle close.")
+                        if self.notifier:
+                            self.notifier.send_custom_alert(
+                                f"[S/R BREAKOUT PENDING] {symbol} LONG - {smart_fmt(level)}",
+                                f"RESISTANCE BREAKOUT PENDING\nSymbol: {symbol}\nLevel: {smart_fmt(level)}\n"
+                                f"Break close: {smart_fmt(close)}\n"
+                                "Required next candle: close above the previous break candle close.\nNo order placed."
+                            )
+
+            # RESISTANCE FALSE BREAKOUT -> SHORT: high above AND close below.
+            if self.enable_short and self.enable_false_breakout:
+                _, near_resistances = sr_manager.get_levels_near_price(high, tolerance=0.02)
+                for level_data in near_resistances:
+                    level = float(level_data["price"])
+                    if not (high > level and close < level):
+                        continue
+                    breakout_key = (symbol, "RESISTANCE", f"{level:.10f}")
+                    with self._sr_breakout_lock:
+                        breakout_pending = breakout_key in self._pending_sr_breakouts
+                    if breakout_pending:
+                        continue
+                    signal_candle = dict(candle)
+                    signal_candle.update({
+                        "pattern_low": low, "pattern_high": high,
+                        "breakout_level": level,
+                        "level_strength": level_data.get("strength", 1),
+                        "level_touches": level_data.get("touches", 0),
+                        "reversal_candle_close": close, "confirmation_close": close,
+                        "false_breakout_high": high,
+                    })
+                    self._register_false_breakout_level(
+                        symbol, signal_candle, "RESISTANCE_FALSE_BREAKOUT_REVERSAL_SHORT", "SHORT"
+                    )
+                    handled = True
+
+            return handled
+        except Exception as exc:
+            _log_exc("S/R-SETUPS", f"[{symbol}] unified S/R setup evaluation failed safely: {exc}")
+            return False
 
     def _cancel_pending_false_breakout(self, key: Tuple[str, str, str], item: dict,
                                        reason: str, price: float) -> None:
@@ -3309,7 +3604,7 @@ class TradingBot:
     def _check_pending_false_breakout(self, symbol: str, price_candle: dict,
                                       allow_entry: bool = True,
                                       closed_candle: bool = False) -> bool:
-        """Mark -> validate 3 closes -> wait 3 closes -> retest -> normal entry flow."""
+        """Mark -> progressive validation (3 closes) -> wait 3 closes -> retest -> normal entry flow."""
         if not self.enable_false_breakout or not closed_candle:
             return False
         try:
@@ -3349,26 +3644,60 @@ class TradingBot:
                     current["last_processed_candle_time"] = candle_time
 
                 if not item.get("validated", False):
-                    valid_close = (price > level) if direction == "LONG" else (price < level)
-                    if not valid_close:
-                        self._cancel_pending_false_breakout(
-                            key, item,
-                            "validation failed: candle did not close beyond the marked level", price
+                    # PROGRESSIVE VALIDATION
+                    #   candle 1: close beyond the ORIGINAL level
+                    #             (LONG: close > support | SHORT: close < resistance)
+                    #   candle 2: close beyond candle 1's close
+                    #   candle 3: close beyond candle 2's close
+                    #             (LONG: strictly higher  | SHORT: strictly lower)
+                    # Candle 2/3 must also remain beyond the original level.
+                    prev_close = item.get("prev_validation_close")
+                    n_next = int(item.get("validation_count", 0)) + 1  # which candle this is (1..3)
+                    beyond_level = (price > level) if direction == "LONG" else (price < level)
+
+                    if prev_close is None:
+                        valid_close = beyond_level
+                        fail_reason = (
+                            "validation failed: candle 1 did not close "
+                            f"{'above the original support' if direction == 'LONG' else 'below the original resistance'}"
                         )
+                    else:
+                        progressing = (price > prev_close) if direction == "LONG" else (price < prev_close)
+                        valid_close = beyond_level and progressing
+                        if not beyond_level:
+                            fail_reason = (
+                                f"validation failed: candle {n_next} close {smart_fmt(price)} is no longer "
+                                f"{'above the original support' if direction == 'LONG' else 'below the original resistance'} "
+                                f"{smart_fmt(level)}"
+                            )
+                        else:
+                            fail_reason = (
+                                f"validation failed: candle {n_next} close {smart_fmt(price)} did not close "
+                                f"{'higher' if direction == 'LONG' else 'lower'} than previous validation "
+                                f"candle close {smart_fmt(prev_close)}"
+                            )
+
+                    if not valid_close:
+                        self._cancel_pending_false_breakout(key, item, fail_reason, price)
                         continue
 
                     with self._false_breakout_lock:
                         current = self._pending_false_breakouts.get(key)
                         if current is None:
                             continue
-                        current["validation_count"] = int(current.get("validation_count", 0)) + 1
-                        validation_count = current["validation_count"]
+                        current["validation_count"] = n_next
+                        current["prev_validation_close"] = price   # tracked per pending setup
+                        validation_count = n_next
                         if validation_count >= 3:
                             current["validated"] = True
                             current["post_validation_count"] = 0
                     self._log("info", "FALSE-BREAKOUT-VALIDATION",
                               f"[{symbol}] {item['strategy']} validation {validation_count}/3: "
-                              f"close={smart_fmt(price)} {'>' if direction == 'LONG' else '<'} {smart_fmt(level)}")
+                              f"close={smart_fmt(price)} "
+                              + (f"{'>' if direction == 'LONG' else '<'} level {smart_fmt(level)}"
+                                 if prev_close is None else
+                                 f"{'>' if direction == 'LONG' else '<'} previous close {smart_fmt(prev_close)} "
+                                 f"(level {smart_fmt(level)})"))
                     if validation_count == 3:
                         self._log("info", "FALSE-BREAKOUT-VALIDATION",
                                   f"[{symbol}] {item['strategy']} level {smart_fmt(level)} validated; "
@@ -3376,7 +3705,8 @@ class TradingBot:
                         if self.notifier:
                             self.notifier.send_custom_alert(
                                 f"[FALSE-BREAKOUT VALIDATED] {symbol} {direction} - {smart_fmt(level)}",
-                                f"{item['strategy']} validated after 3 consecutive closed candles.\n"
+                                f"{item['strategy']} validated after 3 progressive closed candles "
+                                f"(each close {'higher' if direction == 'LONG' else 'lower'} than the previous).\n"
                                 "Now waiting for 3 additional fully closed candles before retest monitoring."
                             )
                     continue
@@ -4371,6 +4701,23 @@ class TradingBot:
                 self._check_pending_false_breakout(
                     symbol, closed_candle, allow_entry=(source != "BACKFILL"), closed_candle=True)
 
+            sr_setup_handled = self._evaluate_sr_breakout_false_breakout(
+                symbol, closed_candle,
+                allow_detection=(
+                    source != "BACKFILL"
+                    and self._pipeline_ready.is_set()
+                    and symbol not in self.active_trades
+                    and not self.daily_loss_tracker.is_limit_reached()
+                    and self._post_exit_cooldown.get(symbol, 0) <= 0
+                ),
+                allow_entry=(
+                    source != "BACKFILL"
+                    and self._pipeline_ready.is_set()
+                    and not self.daily_loss_tracker.is_limit_reached()
+                    and self._post_exit_cooldown.get(symbol, 0) <= 0
+                ),
+            )
+
             if symbol not in self.active_trades:
                 if self._post_exit_cooldown.get(symbol, 0) > 0:
                     self._tick_post_exit_cooldown(symbol)
@@ -4397,9 +4744,9 @@ class TradingBot:
                     candle_list = store_snapshot + [new_forming_candle]
                     self._log("info", "PIPELINE", f"[{symbol}] Strategy evaluation RUNNING on {len(candle_list)} candles (closed + forming)")
 
-                    signal_found = False
+                    signal_found = sr_setup_handled
 
-                    if self.enable_short:
+                    if not signal_found and self.enable_short:
                         triggered, signal_candle, strategy_name, rsi_value = check_short_signal_no_rsi(
                             candle_list, self.sr_managers[symbol], symbol=symbol,
                             notifier=self.notifier,
@@ -4424,7 +4771,7 @@ class TradingBot:
                                                  rsi_value, "SHORT", no_rsi=False)
                                 signal_found = True
 
-                    if self.enable_long and symbol not in self.active_trades:
+                    if not signal_found and self.enable_long and symbol not in self.active_trades:
                         triggered, signal_candle, strategy_name, rsi_value = check_long_signal_no_rsi(
                             candle_list, self.sr_managers[symbol], symbol=symbol,
                             notifier=self.notifier,
@@ -5652,7 +5999,7 @@ def main() -> None:
           f"rejects if contracts < 1 (no max(1,...) fallback)")
     print(f"  RSI Filters       : SHORT >= {RSI_OVERBOUGHT}; LONG {Z_RSI_OVERSOLD_BLOCK} to {RSI_OVERSOLD}; below {Z_RSI_OVERSOLD_BLOCK} blocked")
     print(f"  Volume Expansion  : {'ENABLED' if enable_volume_expansion else 'DISABLED'}")
-    print(f"  False Breakouts   : {'ENABLED' if enable_false_breakout else 'DISABLED'} (3 validation closes + 3 wait closes + retest)")
+    print(f"  False Breakouts   : {'ENABLED' if enable_false_breakout else 'DISABLED'} (3 progressive validation closes + 3 wait closes + retest)")
     if enable_volume_expansion:
         print(f"  Vol Expansion     : lookback={VOL_EXP_LOOKBACK} | tolerance={VOL_EXP_TOLERANCE*100:.2f}% | confirmation required")
     print("  Removed Strategies: Doji, Engulfing, Range Break")
