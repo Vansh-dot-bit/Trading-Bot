@@ -20,6 +20,7 @@ import math
 import threading
 import queue
 import difflib
+import statistics
 import smtplib
 import ssl
 import traceback
@@ -1047,7 +1048,7 @@ def to_candle_symbol(symbol: str) -> str:
 REST_BASE_INDIA = "https://api.india.delta.exchange"
 REST_BASE_GLOBAL = "https://api.delta.exchange"
 
-CANDLE_LIMIT = 200
+CANDLE_LIMIT = 500          # S/R analyses up to 500 closed candles
 MAX_RETRIES = 3
 RETRY_DELAYS = [5, 10, 15]
 TIMEOUT = 30
@@ -1070,8 +1071,7 @@ VOL_EXP_TOLERANCE = 0.002   # CHANGED: 0.30% -> 0.20%
 
 SR_LOOKBACK = 100
 SR_SWING_SENSITIVITY = 5
-SR_MERGE_THRESHOLD = 0.005
-SR_MIN_LEVEL_AGE = 0
+SR_MIN_SCORE = 35.0         # minimum reaction-strength score for a level
 SR_MAX_LEVEL_AGE = 100
 SR_MIN_STRENGTH = 1
 SR_PRICE_TOUCH_THRESHOLD = 0.002
@@ -1085,7 +1085,6 @@ SR_NEAR_PRICE_UPPER_MULT = 1.015
 FALSE_BREAKOUT_PROXIMITY_PCT = 0.002
 FALSE_BREAKOUT_LEVEL_MAX_AGE_CANDLES = SR_MAX_LEVEL_AGE
 
-MIN_SR_DISTANCE_PERCENT = 1.5
 
 ST1_LENGTH = 14
 ST1_FACTOR = 2.0
@@ -1564,7 +1563,7 @@ def check_short_signal_vol_expansion(candles: List[dict]) -> Tuple[bool, Optiona
     lows = [c["low"] for c in prev_candles]
     repeated_low = None
     for low in lows:
-        count = sum(1 for other in lows if abs(other - low) / max(low, 1) <= VOL_EXP_TOLERANCE)
+        count = sum(1 for other in lows if abs(other - low) / low <= VOL_EXP_TOLERANCE)
         if count >= 2:
             if repeated_low is None or low < repeated_low:
                 repeated_low = low
@@ -1632,7 +1631,7 @@ def check_short_signal_support_resistance_manager(candles: List[dict], sr_manage
             continue
 
         signal_candle = confirm_candle.copy()
-        signal_candle["pattern_high"] = confirm_candle["high"]
+        signal_candle["pattern_high"] = break_candle["high"]
         signal_candle["breakout_level"] = support
         signal_candle["level_strength"] = level_dict.get("strength", 1)
         signal_candle["level_touches"] = level_dict.get("touches", 0)
@@ -1744,7 +1743,7 @@ def check_long_signal_vol_expansion(candles: List[dict]) -> Tuple[bool, Optional
     highs = [c["high"] for c in prev_candles]
     repeated_high = None
     for high in highs:
-        count = sum(1 for other in highs if abs(other - high) / max(high, 1) <= VOL_EXP_TOLERANCE)
+        count = sum(1 for other in highs if abs(other - high) / high <= VOL_EXP_TOLERANCE)
         if count >= 2:
             if repeated_high is None or high > repeated_high:
                 repeated_high = high
@@ -1810,7 +1809,7 @@ def check_long_signal_support_resistance_manager(candles: List[dict], sr_manager
             continue
 
         signal_candle = confirm_candle.copy()
-        signal_candle["pattern_low"] = confirm_candle["low"]
+        signal_candle["pattern_low"] = break_candle["low"]
         signal_candle["breakout_level"] = resistance
         signal_candle["level_strength"] = level_dict.get("strength", 1)
         signal_candle["level_touches"] = level_dict.get("touches", 0)
@@ -1953,649 +1952,253 @@ def check_long_signal_no_rsi(
 #  14. SUPPORT/RESISTANCE LEVEL MANAGER
 # ================================================================
 
+@dataclass
+class SRConfig:
+    sensitivity: int = SR_SWING_SENSITIVITY   # candles each side of a swing
+    min_candles: int = SR_LOOKBACK            # minimum candles before levels exist
+    history: int = 500              # candles analysed (bot deque maxlen)
+    atr_period: int = 14
+    touch_pct: float = SR_PRICE_TOUCH_THRESHOLD
+    reaction_window: int = 10       # candles allowed for a reaction to develop
+    success_atr: float = 1.0        # reversal needed to count as a rejection
+    break_atr: float = 0.10         # close this far beyond = break (2 closes confirm)
+    reversal_cap_atr: float = 4.0   # one huge reaction cannot dominate
+    min_score: float = SR_MIN_SCORE           # score range is 0..150
+    zone_overlap: float = 0.5       # shared-touch fraction => same reaction zone
+    base_max_age: int = SR_MAX_LEVEL_AGE      # +15 candles per strength point
+    max_breaks: int = 3             # confirmed breaks that invalidate a level
+
+
+def atr_series(candles, period=14):
+    """Wilder ATR; early values use the mean of the true ranges seen so far."""
+    out, atr, prev_close = [], 0.0, None
+    for i, c in enumerate(candles):
+        tr = c["high"] - c["low"]
+        if prev_close is not None:
+            tr = max(tr, abs(c["high"] - prev_close), abs(c["low"] - prev_close))
+        atr += (tr - atr) / min(i + 1, period)
+        out.append(atr)
+        prev_close = c["close"]
+    return out
+
+
+def find_swings(candles, s):
+    """(index, price, side). side -1 = swing high, +1 = swing low.
+    Equal highs/lows keep the FIRST candle of the plateau (old code dropped both)."""
+    swings = []
+    for i in range(s, len(candles) - s):
+        left, right = candles[i - s:i], candles[i + 1:i + s + 1]
+        h, l = candles[i]["high"], candles[i]["low"]
+        if all(h > c["high"] for c in left) and all(h >= c["high"] for c in right):
+            swings.append((i, h, -1))
+        if all(l < c["low"] for c in left) and all(l <= c["low"] for c in right):
+            swings.append((i, l, 1))
+    return swings
+
+
+def analyse_level(candles, atrs, start, price, side, cfg):
+    """Walk forward from the formation swing and record every reaction.
+    side +1: price is above the level (support); -1: below (resistance)."""
+    n = len(candles)
+    reactions, touches, successes, fails, breaks = [], [], 0, 0, 0
+    last_good, i = start, start
+    in_zone_lock = False
+    while i < n:
+        c = candles[i]
+        atr = atrs[i] or price * cfg.touch_pct
+        zone = price * cfg.touch_pct
+        buf = atr * cfg.break_atr
+        beyond = (price - c["close"]) * side > buf
+        if beyond and i + 1 < n and (price - candles[i + 1]["close"]) * side > buf:
+            breaks += 1
+            side = -side                      # role reversal
+            last_good, i, in_zone_lock = i + 1, i + 2, True
+            continue
+        near = c["low"] <= price + zone and c["high"] >= price - zone
+        if in_zone_lock:                      # must leave the zone before re-testing
+            in_zone_lock = near
+            i += 1
+            continue
+        if not (near or i == start):
+            i += 1
+            continue
+        best, j, broke = 0.0, i + 1, False
+        end = min(n, i + 1 + cfg.reaction_window)
+        while j < end:
+            if (price - candles[j]["close"]) * side > buf:
+                broke = True
+                break
+            move = (candles[j]["high"] - price) if side > 0 else (price - candles[j]["low"])
+            best = max(best, move / atr)
+            j += 1
+        complete = broke or (i + 1 + cfg.reaction_window) <= n
+        good = best >= cfg.success_atr
+        if good or complete:                  # unresolved reactions are not judged
+            touches.append(i)
+            reactions.append(min(best, cfg.reversal_cap_atr))
+            if good:
+                successes, last_good = successes + 1, i
+            else:
+                fails += 1
+        in_zone_lock = True
+        i += 1
+    return {"reactions": reactions, "touch_idx": touches, "successes": successes,
+            "fails": fails, "breaks": breaks, "last_good": last_good}
+
+
+def score_level(st, cfg):
+    r = st["reactions"]
+    if not r:
+        return 0.0
+    cap, n = cfg.reversal_cap_atr, len(r)
+    confidence = n / (n + 1.0)
+    magnitude = (0.35 * statistics.median(r) + 0.15 * statistics.fmean(r)) / cap
+    rate = st["successes"] / (st["successes"] + st["fails"] + st["breaks"] + 1.0)
+    count = min(st["successes"], 4) / 4.0
+    # magnitude weight grows with evidence: x1.0 for one touch, towards x2.0
+    return round(100.0 * (magnitude * 2 * confidence + 0.30 * rate + 0.20 * count), 2)
+
+
+def same_zone(weak, strong, cfg):
+    """Distance is judged against how far price actually reacts, then shared history."""
+    gap = abs(weak["price"] - strong["price"])
+    if gap > strong["_reach"]:
+        return False                          # a full reaction fits between them
+    w = cfg.reaction_window
+    shared = sum(any(abs(a - b) <= w for b in strong["_touch_idx"]) for a in weak["_touch_idx"])
+    if shared / max(len(weak["_touch_idx"]), 1) >= cfg.zone_overlap:
+        return True                           # same market events
+    own = weak["_successes"] - shared
+    return own < 2                            # 2+ separate rejections = independent
+
+
+def build_levels(candles, cfg=SRConfig()):
+    """Return (supports, resistances) from closed candles only."""
+    candles = list(candles)[-cfg.history:]
+    if len(candles) < cfg.min_candles:
+        return [], []
+    atrs = atr_series(candles, cfg.atr_period)
+    close, n = candles[-1]["close"], len(candles)
+    cands = {}
+    for idx, price, side in find_swings(candles, cfg.sensitivity):
+        st = analyse_level(candles, atrs, idx, price, side, cfg)
+        score = score_level(st, cfg)
+        strength = max(1, min(5, st["successes"]))
+        age = n - 1 - st["last_good"]
+        if (score < cfg.min_score or st["breaks"] >= cfg.max_breaks
+                or age > cfg.base_max_age + 15 * strength):
+            continue
+        lv = {"price": price, "type": "SUPPORT" if (close - price or side) > 0 else "RESISTANCE",
+              "strength": strength, "touches": len(st["touch_idx"]), "age": age,
+              "index": int(candles[idx]["time"]), "score": score,
+              "_touch_idx": st["touch_idx"], "_successes": st["successes"],
+              "_reach": statistics.median(st["reactions"]) * atrs[-1]}
+        old = cands.get(price)
+        if old is None or lv["score"] > old["score"]:
+            cands[price] = lv
+    out = []
+    for kind in ("SUPPORT", "RESISTANCE"):
+        kept = []
+        pool = sorted((l for l in cands.values() if l["type"] == kind),
+                      key=lambda l: (-l["score"], l["age"], l["price"]))
+        for lv in pool:                       # compared with kept levels only: no chaining
+            if not any(same_zone(lv, k, cfg) for k in kept):
+                kept.append(lv)
+        out.append(sorted(kept, key=lambda l: l["price"]))
+    return out[0], out[1]
+
+
 class SRLevelManager:
+    """Holds the final S/R levels of one symbol. Every price is a real swing high/low.
+
+    Levels are rebuilt from the closed candles on every update, so startup and
+    live results are identical and nothing can drift through repeated merging.
+    """
+
     def __init__(self, symbol: str, lookback: int = SR_LOOKBACK,
-                 merge_threshold: float = SR_MERGE_THRESHOLD,
-                 min_age: int = SR_MIN_LEVEL_AGE,
                  max_age: int = SR_MAX_LEVEL_AGE,
                  min_strength: int = SR_MIN_STRENGTH,
-                 min_distance_percent: float = MIN_SR_DISTANCE_PERCENT,
-                 notifier: Optional[GmailNotifier] = None):
+                 notifier: Optional[GmailNotifier] = None,
+                 config: Optional[SRConfig] = None):
         self.symbol = symbol
-        self.lookback = lookback
-        self.merge_threshold = merge_threshold
-        self.min_age = 0
-        self.max_age = max_age
         self.min_strength = min_strength
-        self.min_distance_percent = min_distance_percent
         self.notifier = notifier
-
-        self.resistance_levels: List[Dict] = []
+        self.cfg = config or SRConfig(min_candles=lookback, base_max_age=max_age)
         self.support_levels: List[Dict] = []
-        self.pending_swing_highs: List[float] = []
-        self.pending_swing_lows: List[float] = []
-
-        # Progress markers are candle timestamps (seconds), NOT list positions, so they
-        # stay valid when the candle deque rolls over at maxlen.
-        self._last_processed_time = 0
-        self._last_strength_time = 0
-        # Levels the latest closed candle just crossed (see get_breakout_candidates).
+        self.resistance_levels: List[Dict] = []
+        # Levels the latest closed candle crossed (see get_breakout_candidates).
         self.recent_breaks: List[Dict] = []
-
         self._lock = threading.RLock()
 
-    def _progress_log(self, msg: str) -> None:
-        logger.debug(f"[S/R-DEBUG][{self.symbol}] {msg}")
-
-    def _log_new_level(self, level_type: str, price: float) -> None:
-        _log("info", "S/R", f"[{self.symbol}] NEW {level_type} | {smart_fmt(price)}")
-
-    def _log_merged_levels(self, level_type: str, prices: List[float], merged_price: float) -> None:
-        price_strs = [smart_fmt(p) for p in prices]
-        _log("info", "S/R", f"[{self.symbol}] MERGED | {' + '.join(price_strs)} → {smart_fmt(merged_price)}")
-
-    def _log_filtered_levels(self, level_type: str, prices: List[float], merged_price: float) -> None:
-        price_strs = [smart_fmt(p) for p in prices]
-        _log("info", "S/R", f"[{self.symbol}] FILTERED | {' + '.join(price_strs)} → {smart_fmt(merged_price)} | <{self.min_distance_percent}%")
-
-    def _log_reclassified_level(self, old_type: str, new_type: str, price: float, current_price: float) -> None:
-        _log("info", "S/R", f"[{self.symbol}] RECLASSIFIED | {old_type} → {new_type} | {smart_fmt(price)} | price={smart_fmt(current_price)}")
+    def update_levels(self, candles: List[dict], initializing: bool = False) -> None:
+        candles = list(candles)
+        if len(candles) < self.cfg.min_candles:
+            logger.debug(f"[S/R-DEBUG][{self.symbol}] Not enough candles: "
+                         f"{len(candles)} < {self.cfg.min_candles}")
+            return
+        with self._lock:
+            old_levels = self.support_levels + self.resistance_levels
+            supports, resistances = build_levels(candles, self.cfg)
+            self.recent_breaks = []
+            if not initializing and len(candles) >= 2:
+                prev_close, close = candles[-2]["close"], candles[-1]["close"]
+                for lv in old_levels:
+                    p = lv["price"]
+                    up = lv["type"] == "RESISTANCE" and prev_close <= p < close
+                    down = lv["type"] == "SUPPORT" and prev_close >= p > close
+                    if up or down:
+                        self.recent_breaks.append(dict(lv, break_time=int(candles[-1]["time"])))
+            self.support_levels, self.resistance_levels = supports, resistances
+            before = {(l["type"], l["price"]) for l in old_levels}
+            after = {(l["type"], l["price"]) for l in supports + resistances}
+            if initializing or before != after:
+                self._log_final_levels()
 
     def _log_final_levels(self) -> None:
-        support_strs = [smart_fmt(l["price"]) for l in sorted(self.support_levels, key=lambda x: x["price"])]
-        resistance_strs = [smart_fmt(l["price"]) for l in sorted(self.resistance_levels, key=lambda x: x["price"])]
+        def _fmt(levels):
+            return ", ".join(f"{smart_fmt(l['price'])} ({l['score']:.0f})" for l in levels) or "none"
+        _log("info", "S/R", f"[{self.symbol}] FINAL | S: {_fmt(self.support_levels)} "
+                            f"| R: {_fmt(self.resistance_levels)}")
 
-        s_str = ", ".join(support_strs) if support_strs else "none"
-        r_str = ", ".join(resistance_strs) if resistance_strs else "none"
+    def _filter(self, levels: List[Dict], keep) -> List[Dict]:
+        return [dict(l) for l in levels
+                if l.get("strength", 1) >= self.min_strength and keep(l["price"])]
 
-        _log("info", "S/R", f"[{self.symbol}] FINAL | S: {s_str} | R: {r_str}")
-
-    def _remember_break(self, from_type: str, level: dict,
-                        break_time: Optional[int], prev_close: Optional[float]) -> None:
-        """Remember a level that the latest closed candle genuinely crossed."""
-        if break_time is None or prev_close is None:
-            return
-        price = level["price"]
-        if from_type == "RESISTANCE":
-            crossed = prev_close <= price      # was below/at it, closed above it now
-        else:
-            crossed = prev_close >= price      # was above/at it, closed below it now
-        if not crossed:
-            return
-        self.recent_breaks.append({
-            "price": price,
-            "from_type": from_type,
-            "strength": level.get("strength", 1),
-            "touches": level.get("touches", 1),
-            "break_time": int(break_time),
-            "age": 0,
-        })
-
-    def _age_recent_breaks(self) -> None:
-        for b in self.recent_breaks:
-            b["age"] += 1
-        self.recent_breaks = [b for b in self.recent_breaks if b["age"] <= 3]
-
-    def get_breakout_candidates(self, from_type: str, break_time: int) -> List[Dict]:
-        """Levels the breakout strategies may test for a break candle opened at break_time.
-
-        = currently active levels of that type
-        + levels that this very break candle pushed across price (they are moved to
-          the opposite list immediately after it closes - without this memory the
-          breakout strategies could never see them on the confirmation candle).
-        """
+    def get_levels_near_price(self, current_price: float,
+                              tolerance: float = 0.02) -> Tuple[List[Dict], List[Dict]]:
         with self._lock:
-            base = self.resistance_levels if from_type == "RESISTANCE" else self.support_levels
-            out = [dict(l) for l in base if l.get("strength", 1) >= self.min_strength]
-            for b in self.recent_breaks:
-                if (b["from_type"] == from_type and b["break_time"] == break_time
-                        and b["strength"] >= self.min_strength):
-                    if not any(abs(o["price"] - b["price"]) < 1e-12 for o in out):
-                        out.append({"price": b["price"], "strength": b["strength"],
-                                    "touches": b["touches"], "type": from_type})
-            return out
-
-    def _reclassify_levels_by_price(self, current_price: float,
-                                     break_time: Optional[int] = None,
-                                     prev_close: Optional[float] = None) -> None:
-        """Move levels to the correct side of price. With break_time/prev_close
-        (live updates only) crossed levels are also remembered in recent_breaks."""
-        with self._lock:
-            reclassified = []
-
-            new_resistances = []
-            for level in self.resistance_levels:
-                price = level["price"]
-                if price < current_price:
-                    level_copy = dict(level)
-                    level_copy["type"] = "SUPPORT"
-                    self.support_levels.append(level_copy)
-                    self._log_reclassified_level("RESISTANCE", "SUPPORT", price, current_price)
-                    reclassified.append(level_copy)
-                    self._remember_break("RESISTANCE", level, break_time, prev_close)
-                else:
-                    new_resistances.append(level)
-            self.resistance_levels = new_resistances
-
-            new_supports = []
-            for level in self.support_levels:
-                price = level["price"]
-                if price > current_price:
-                    level_copy = dict(level)
-                    level_copy["type"] = "RESISTANCE"
-                    self.resistance_levels.append(level_copy)
-                    self._log_reclassified_level("SUPPORT", "RESISTANCE", price, current_price)
-                    reclassified.append(level_copy)
-                    self._remember_break("SUPPORT", level, break_time, prev_close)
-                else:
-                    new_supports.append(level)
-            self.support_levels = new_supports
-
-            self._deduplicate_levels()
-
-            if reclassified:
-                self._progress_log(f"Reclassified {len(reclassified)} levels based on price {smart_fmt(current_price)}")
-
-    def _dedupe_one_side(self, levels: List[Dict]) -> List[Dict]:
-        kept: List[Dict] = []
-        for level in sorted(levels, key=lambda l: l.get("strength", 1), reverse=True):
-            price = level["price"]
-            if any(abs(k["price"] - price) / max(abs(price), 1e-12) < self.merge_threshold for k in kept):
-                continue
-            kept.append(level)
-        return kept
-
-    def _deduplicate_levels(self) -> None:
-        self.support_levels = self._dedupe_one_side(self.support_levels)
-        self.resistance_levels = self._dedupe_one_side(self.resistance_levels)
-
-    def _merge_levels(self, levels: List[Dict], level_type: str) -> List[Dict]:
-        if not levels:
-            return []
-
-        sorted_levels = sorted(levels, key=lambda x: x["price"])
-        merged = []
-        i = 0
-
-        while i < len(sorted_levels):
-            current = sorted_levels[i]
-            group = [current]
-            j = i + 1
-
-            while j < len(sorted_levels):
-                group_avg = sum(l["price"] for l in group) / len(group)
-                if abs(sorted_levels[j]["price"] - group_avg) / max(group_avg, 1) <= self.merge_threshold:
-                    group.append(sorted_levels[j])
-                    j += 1
-                else:
-                    break
-
-            if len(group) == 1:
-                merged.append(group[0])
-            else:
-                total_touches = sum(l.get("touches", 1) for l in group)
-                total_strength = sum(l.get("strength", 1) for l in group)
-                merged_price = 0.0
-                total_weight = 0.0
-
-                for l in group:
-                    weight = l.get("touches", 1) * l.get("strength", 1)
-                    merged_price += l["price"] * weight
-                    total_weight += weight
-
-                if total_weight > 0:
-                    merged_price /= total_weight
-                else:
-                    merged_price = sum(l["price"] for l in group) / len(group)
-
-                merged_level = {
-                    "price": round(merged_price, 8),
-                    "age": min(l.get("age", 0) for l in group),
-                    "strength": min(5, total_strength),
-                    "touches": total_touches,
-                    "type": level_type,
-                    "index": min(l.get("index", 0) for l in group),
-                    "_touch_active": any(l.get("_touch_active", False) for l in group),
-                    "_touch_counted": any(l.get("_touch_counted", False) for l in group),
-                    "_merged_from": len(group),
-                    "_original_prices": [l["price"] for l in group],
-                }
-
-                self._log_merged_levels(level_type, [l["price"] for l in group], merged_price)
-                self._progress_log(f"Merged {level_type} levels: {[smart_fmt(l['price']) for l in group]} → {smart_fmt(merged_price)} (touches={total_touches}, strength={min(5, total_strength)})")
-
-                merged.append(merged_level)
-
-            i = j
-
-        return merged
-
-    def _apply_final_proximity_filter(self, levels: List[Dict], level_type: str) -> List[Dict]:
-        if not levels:
-            return []
-
-        working = levels.copy()
-        merged_count = 0
-        iterations = 0
-
-        while True:
-            iterations += 1
-            if len(working) <= 1:
-                break
-
-            working.sort(key=lambda x: x["price"])
-            merged_this_round = []
-            new_working = []
-            i = 0
-
-            while i < len(working):
-                current = working[i]
-                group = [current]
-                j = i + 1
-
-                while j < len(working):
-                    group_avg = sum(l["price"] for l in group) / len(group)
-                    dist_pct = abs(working[j]["price"] - group_avg) / max(group_avg, 1) * 100
-
-                    if dist_pct < self.min_distance_percent:
-                        group.append(working[j])
-                        j += 1
-                    else:
-                        break
-
-                if len(group) == 1:
-                    new_working.append(group[0])
-                else:
-                    merged_this_round.extend(group)
-
-                    total_weight = 0.0
-                    merged_price = 0.0
-                    total_touches = 0
-                    total_strength = 0
-                    min_age = float('inf')
-
-                    for l in group:
-                        weight = l.get("touches", 1) * l.get("strength", 1)
-                        merged_price += l["price"] * weight
-                        total_weight += weight
-                        total_touches += l.get("touches", 1)
-                        total_strength += l.get("strength", 1)
-                        if l.get("age", 0) < min_age:
-                            min_age = l.get("age", 0)
-
-                    if total_weight > 0:
-                        merged_price /= total_weight
-                    else:
-                        merged_price = sum(l["price"] for l in group) / len(group)
-
-                    merged_level = {
-                        "price": round(merged_price, 8),
-                        "age": min_age if min_age != float('inf') else 0,
-                        "strength": min(5, total_strength),
-                        "touches": total_touches,
-                        "type": level_type,
-                        "index": min(l.get("index", 0) for l in group),
-                        "_touch_active": any(l.get("_touch_active", False) for l in group),
-                        "_touch_counted": any(l.get("_touch_counted", False) for l in group),
-                        "_proximity_merged_from": len(group),
-                        "_proximity_prices": [l["price"] for l in group],
-                    }
-
-                    self._log_filtered_levels(level_type, [l["price"] for l in group], merged_price)
-                    self._progress_log(f"Proximity filtered {level_type}: {[smart_fmt(l['price']) for l in group]} → {smart_fmt(merged_price)} (touches={total_touches}, strength={min(5, total_strength)})")
-
-                    new_working.append(merged_level)
-                    merged_count += len(group) - 1
-
-                i = j
-
-            working = new_working
-
-            if not merged_this_round:
-                break
-
-            if iterations > 100:
-                self._progress_log(f"Proximity filter exceeded max iterations, stopping")
-                break
-
-        return working
-
-    def _consolidate_levels(self, candles: List[dict], break_time: Optional[int] = None,
-                            prev_close: Optional[float] = None) -> None:
-        """merge -> reclassify -> final proximity filter (shared by init and live)."""
-        self.resistance_levels = self._merge_levels(self.resistance_levels, "RESISTANCE")
-        self.support_levels = self._merge_levels(self.support_levels, "SUPPORT")
-
-        current_price = candles[-1]["close"] if candles else 0
-        if current_price > 0:
-            self._reclassify_levels_by_price(current_price, break_time=break_time, prev_close=prev_close)
-
-        before_r = len(self.resistance_levels)
-        before_s = len(self.support_levels)
-        self.resistance_levels = self._apply_final_proximity_filter(self.resistance_levels, "RESISTANCE")
-        self.support_levels = self._apply_final_proximity_filter(self.support_levels, "SUPPORT")
-        if before_r != len(self.resistance_levels) or before_s != len(self.support_levels):
-            self._progress_log(
-                f"Proximity filter | RESISTANCE: {before_r}->{len(self.resistance_levels)} | "
-                f"SUPPORT: {before_s}->{len(self.support_levels)}"
-            )
-        self._log_final_levels()
-
-    def update_levels(self, candles: List[dict], initializing: bool = False) -> None:
-        """Progress is tracked by candle TIMESTAMP, not list position. (The old
-        index-based tracking froze forever once the 500-candle deque was full.)"""
-        if len(candles) < self.lookback:
-            self._progress_log(f"Not enough candles: {len(candles)} < {self.lookback}")
-            return
-
-        with self._lock:
-            if initializing:
-                self._progress_log(f"INITIAL SCAN STARTED | Candles={len(candles)}")
-                self._reset_all_levels()
-                self._last_processed_time = 0
-                self._last_strength_time = 0
-                self.recent_breaks.clear()
-
-                self._run_initial_scan(candles)
-
-                self._last_processed_time = int(candles[-1]["time"])
-                self._consolidate_levels(candles)
-            else:
-                last_time = self._last_processed_time
-                new_positions = [i for i, c in enumerate(candles) if c["time"] > last_time]
-                if not new_positions:
-                    self._progress_log("No new candles to process")
-                    return
-
-                self._progress_log(
-                    f"LIVE INCREMENTAL UPDATE | New Candles={len(new_positions)} | "
-                    f"t={candles[new_positions[0]]['time']}->{candles[new_positions[-1]]['time']}"
-                )
-
-                for pos in new_positions:
-                    # A swing is confirmed only after SR_SWING_SENSITIVITY candles to its
-                    # right have closed; the newly closed candle is `pos`.
-                    candidate = pos - SR_SWING_SENSITIVITY
-                    if candidate >= SR_SWING_SENSITIVITY:
-                        context = candles[candidate - SR_SWING_SENSITIVITY: candidate + SR_SWING_SENSITIVITY + 1]
-                        self._process_candle_at_index(int(candles[candidate]["time"]), context, candles)
-
-                self._last_processed_time = int(candles[-1]["time"])
-
-                self._age_levels()
-                self._age_recent_breaks()
-                self._update_level_strength(candles)
-
-                prev_close = candles[-2]["close"] if len(candles) >= 2 else None
-                self._consolidate_levels(
-                    candles, break_time=int(candles[-1]["time"]), prev_close=prev_close
-                )
-
-    def _reset_all_levels(self) -> None:
-        self.resistance_levels.clear()
-        self.support_levels.clear()
-        self.pending_swing_highs.clear()
-        self.pending_swing_lows.clear()
-
-    def _run_initial_scan(self, candles: List[dict]) -> None:
-        n = len(candles)
-        sensitivity = SR_SWING_SENSITIVITY
-
-        self._progress_log(f"Initial scan over {n} candles with sensitivity={sensitivity}")
-
-        for i in range(sensitivity, n - sensitivity):
-            is_high = True
-            for j in range(1, sensitivity + 1):
-                if candles[i]["high"] <= candles[i - j]["high"] or candles[i]["high"] <= candles[i + j]["high"]:
-                    is_high = False
-                    break
-            if is_high:
-                price = candles[i]["high"]
-                if not self._level_exists(self.resistance_levels, price):
-                    new_level = {
-                        "price": price,
-                        "age": 0,
-                        "strength": 1,
-                        "touches": 1,
-                        "type": "RESISTANCE",
-                        "index": int(candles[i]["time"]),
-                        "_touch_active": False,
-                        "_touch_counted": False
-                    }
-                    self.resistance_levels.append(new_level)
-                    self.pending_swing_highs.append(price)
-                    self._log_new_level("RESISTANCE", price)
-                    self._progress_log(f"New RESISTANCE at {smart_fmt(price)} (index {i})")
-
-            is_low = True
-            for j in range(1, sensitivity + 1):
-                if candles[i]["low"] >= candles[i - j]["low"] or candles[i]["low"] >= candles[i + j]["low"]:
-                    is_low = False
-                    break
-            if is_low:
-                price = candles[i]["low"]
-                if not self._level_exists(self.support_levels, price):
-                    new_level = {
-                        "price": price,
-                        "age": 0,
-                        "strength": 1,
-                        "touches": 1,
-                        "type": "SUPPORT",
-                        "index": int(candles[i]["time"]),
-                        "_touch_active": False,
-                        "_touch_counted": False
-                    }
-                    self.support_levels.append(new_level)
-                    self.pending_swing_lows.append(price)
-                    self._log_new_level("SUPPORT", price)
-                    self._progress_log(f"New SUPPORT at {smart_fmt(price)} (index {i})")
-
-        self._update_level_strength(candles)
-
-        self._progress_log(f"Initial scan complete: {len(self.support_levels)} supports, {len(self.resistance_levels)} resistances")
-
-    def _process_candle_at_index(self, idx: int, context: List[dict], full_candles: List[dict]) -> None:
-        if len(context) < SR_SWING_SENSITIVITY * 2 + 1:
-            return
-
-        sensitivity = SR_SWING_SENSITIVITY
-        check_pos = sensitivity
-
-        is_high = True
-        for j in range(1, sensitivity + 1):
-            if (check_pos - j < 0 or check_pos + j >= len(context)):
-                is_high = False
-                break
-            if context[check_pos]["high"] <= context[check_pos - j]["high"] or context[check_pos]["high"] <= context[check_pos + j]["high"]:
-                is_high = False
-                break
-        if is_high:
-            price = context[check_pos]["high"]
-            if not self._level_exists(self.resistance_levels, price):
-                new_level = {
-                    "price": price,
-                    "age": 0,
-                    "strength": 1,
-                    "touches": 1,
-                    "type": "RESISTANCE",
-                    "index": idx,
-                    "_touch_active": False,
-                    "_touch_counted": False
-                }
-                self.resistance_levels.append(new_level)
-                self.pending_swing_highs.append(price)
-                self._log_new_level("RESISTANCE", price)
-                self._progress_log(f"New RESISTANCE at {smart_fmt(price)}")
-
-        is_low = True
-        for j in range(1, sensitivity + 1):
-            if (check_pos - j < 0 or check_pos + j >= len(context)):
-                is_low = False
-                break
-            if context[check_pos]["low"] >= context[check_pos - j]["low"] or context[check_pos]["low"] >= context[check_pos + j]["low"]:
-                is_low = False
-                break
-        if is_low:
-            price = context[check_pos]["low"]
-            if not self._level_exists(self.support_levels, price):
-                new_level = {
-                    "price": price,
-                    "age": 0,
-                    "strength": 1,
-                    "touches": 1,
-                    "type": "SUPPORT",
-                    "index": idx,
-                    "_touch_active": False,
-                    "_touch_counted": False
-                }
-                self.support_levels.append(new_level)
-                self.pending_swing_lows.append(price)
-                self._log_new_level("SUPPORT", price)
-                self._progress_log(f"New SUPPORT at {smart_fmt(price)}")
-
-    def _level_exists(self, levels: List[Dict], price: float, tolerance: float = 0.002) -> bool:
-        for level in levels:
-            if abs(level["price"] - price) / max(price, 1) < tolerance:
-                return True
-        return False
-
-    def _update_level_strength(self, candles: List[dict]) -> None:
-        """Count distinct wick tests that reject an S/R level.
-
-        A candle must overlap the level's 0.2% zone. Resistance rejection means
-        the candle closes below resistance; support rejection means it closes
-        above support. Consecutive candles in one uninterrupted test count only
-        once. Each candle (identified by its timestamp) is processed once.
-        """
-        if not candles:
-            return
-
-        new_candles = [c for c in candles if c["time"] > self._last_strength_time]
-        if not new_candles:
-            return
-
-        levels = [
-            (self.resistance_levels, "RESISTANCE"),
-            (self.support_levels, "SUPPORT"),
-        ]
-
-        for candle in new_candles:
-            candle_time = candle["time"]
-            candle_high = candle["high"]
-            candle_low = candle["low"]
-            candle_close = candle["close"]
-
-            for level_list, level_type in levels:
-                for level in level_list:
-                    # level["index"] holds the swing candle's timestamp. Do not count
-                    # tests that occurred before this swing formed.
-                    if candle_time <= level.get("index", -1):
-                        continue
-
-                    level_price = level["price"]
-                    threshold = level_price * SR_PRICE_TOUCH_THRESHOLD
-                    overlaps_zone = (
-                        candle_low <= level_price + threshold
-                        and candle_high >= level_price - threshold
-                    )
-
-                    if not overlaps_zone:
-                        level["_touch_active"] = False
-                        level["_touch_counted"] = False
-                        continue
-
-                    if level.get("_touch_counted", False):
-                        continue
-
-                    if level_type == "RESISTANCE":
-                        rejected = candle_close < level_price
-                    else:
-                        rejected = candle_close > level_price
-
-                    level["_touch_active"] = True
-                    if rejected:
-                        level["strength"] = min(5, level.get("strength", 1) + 1)
-                        level["touches"] = level.get("touches", 1) + 1
-                        level["age"] = 0
-                        level["_touch_counted"] = True
-                        self._progress_log(
-                            f"{level_type} rejected: {smart_fmt(level_price)} "
-                            f"{'*' * level['strength']} (touches={level['touches']})"
-                        )
-
-        self._last_strength_time = int(candles[-1]["time"])
-
-    def _age_levels(self) -> List[Dict]:
-        expired_levels = []
-
-        new_resistances = []
-        for level in self.resistance_levels:
-            effective_max_age = self.max_age + (level["strength"] * 15)
-            level["age"] += 1
-            if level["age"] <= effective_max_age:
-                new_resistances.append(level)
-            else:
-                expired_levels.append(level)
-                self._progress_log(f"RESISTANCE expired: {smart_fmt(level['price'])} (age {level['age']}/{effective_max_age})")
-        self.resistance_levels = new_resistances
-
-        new_supports = []
-        for level in self.support_levels:
-            effective_max_age = self.max_age + (level["strength"] * 15)
-            level["age"] += 1
-            if level["age"] <= effective_max_age:
-                new_supports.append(level)
-            else:
-                expired_levels.append(level)
-                self._progress_log(f"SUPPORT expired: {smart_fmt(level['price'])} (age {level['age']}/{effective_max_age})")
-        self.support_levels = new_supports
-
-        return expired_levels
-
-    def get_levels_near_price(self, current_price: float, tolerance: float = 0.02) -> Tuple[List[Dict], List[Dict]]:
-        with self._lock:
-            threshold = current_price * tolerance
-            supports = [l for l in self.support_levels
-                        if abs(l["price"] - current_price) <= threshold
-                        and l["strength"] >= self.min_strength]
-            resistances = [l for l in self.resistance_levels
-                           if abs(l["price"] - current_price) <= threshold
-                           and l["strength"] >= self.min_strength]
-            return supports, resistances
+            def near(p):
+                return abs(p - current_price) <= current_price * tolerance
+            return (self._filter(self.support_levels, near),
+                    self._filter(self.resistance_levels, near))
 
     def get_levels_outside_near_price_zone(self, current_price: float) -> Tuple[List[Dict], List[Dict]]:
-        """Return (supports, resistances) lying strictly OUTSIDE the +/-1.5% band
-        around current_price, i.e. price < current*0.985 or price > current*1.015.
-
-        - Levels exactly on either boundary are excluded.
-        - The existing minimum-strength condition (self.min_strength) is preserved.
-        - Returns COPIES: stored support/resistance levels are never modified,
-          deleted or mutated by this method.
-        - Independent of get_levels_near_price() (the 2% false-breakout lookup) and
-          of any other relevance filter; nothing else calls this method.
-        """
         if current_price is None or current_price <= 0:
             return [], []
-        lower = current_price * SR_NEAR_PRICE_LOWER_MULT
-        upper = current_price * SR_NEAR_PRICE_UPPER_MULT
         with self._lock:
-            def _outside(level: Dict) -> bool:
-                p = level["price"]
-                return (p < lower or p > upper) and level.get("strength", 1) >= self.min_strength
-            supports = [dict(l) for l in self.support_levels if _outside(l)]
-            resistances = [dict(l) for l in self.resistance_levels if _outside(l)]
-        return supports, resistances
+            def far(p):
+                return (p < current_price * SR_NEAR_PRICE_LOWER_MULT
+                        or p > current_price * SR_NEAR_PRICE_UPPER_MULT)
+            return (self._filter(self.support_levels, far),
+                    self._filter(self.resistance_levels, far))
+
+    def get_breakout_candidates(self, from_type: str, break_time: int) -> List[Dict]:
+        """Active levels of from_type, plus those the break candle itself crossed."""
+        with self._lock:
+            base = self.resistance_levels if from_type == "RESISTANCE" else self.support_levels
+            out = self._filter(base, lambda p: True)
+            for b in self.recent_breaks:
+                if (b["type"] == from_type and b["break_time"] == break_time
+                        and all(o["price"] != b["price"] for o in out)):
+                    out.append(dict(b))
+            return out
 
     def reset(self) -> None:
         with self._lock:
-            self.resistance_levels.clear()
-            self.support_levels.clear()
-            self.pending_swing_highs.clear()
-            self.pending_swing_lows.clear()
-            self._last_processed_time = 0
-            self._last_strength_time = 0
-            self.recent_breaks.clear()
-            _log("info", f"S/R [{self.symbol}]", "Levels reset")
+            self.support_levels = []
+            self.resistance_levels = []
+            self.recent_breaks = []
+        _log("info", f"S/R [{self.symbol}]", "Levels reset")
 
 
 # ================================================================
@@ -3419,9 +3022,9 @@ class TradingBot:
                     "confirmation_close": close,
                 })
                 if direction == "SHORT":
-                    signal_candle["pattern_high"] = high
+                    signal_candle["pattern_high"] = item["breakout_high"]
                 else:
-                    signal_candle["pattern_low"] = low
+                    signal_candle["pattern_low"] = item["breakout_low"]
 
                 # Uses the existing sizing, wallet, position, order and safety flow.
                 self._on_signal(
@@ -3449,6 +3052,17 @@ class TradingBot:
                     if level.get("strength", 1) >= sr_manager.min_strength
                 ]
 
+            # S/R prices are now stable, so forget "already seen" false-breakout
+            # marks once their level is gone (otherwise they would block forever).
+            if supports or resistances:
+                live = {f"{l['price']:.10f}" for l in supports + resistances}
+                with self._false_breakout_lock:
+                    self._seen_false_breakout_levels = {
+                        k for k in self._seen_false_breakout_levels
+                        if k[0] != symbol or k[2] in live
+                        or k in self._pending_false_breakouts
+                    }
+
             # Retain the existing breakout-candidate distance guard.
             distance_limit = close * 0.50
 
@@ -3473,6 +3087,7 @@ class TradingBot:
                                 "level": level, "direction": "SHORT",
                                 "strategy": "SUPPORT_BREAKDOWN_SHORT",
                                 "detection_time": candle_time, "break_close": close,
+                                "breakout_high": high, "breakout_low": low,
                                 "level_strength": level_data.get("strength", 1),
                                 "level_touches": level_data.get("touches", 0),
                             }
@@ -3536,6 +3151,7 @@ class TradingBot:
                                 "level": level, "direction": "LONG",
                                 "strategy": "RESISTANCE_BREAKOUT_LONG",
                                 "detection_time": candle_time, "break_close": close,
+                                "breakout_high": high, "breakout_low": low,
                                 "level_strength": level_data.get("strength", 1),
                                 "level_touches": level_data.get("touches", 0),
                             }
@@ -5618,14 +5234,11 @@ class TradingBot:
         print(f"  Vol Expansion     : lookback={VOL_EXP_LOOKBACK} | tolerance={VOL_EXP_TOLERANCE*100:.2f}% | "
               f"requires 1 confirmation candle after breakout")
         print(f"  S/R Trade Timing  : IMMEDIATE on confirmation candle close")
-        print(f"  S/R Init          : Complete historical scan (all swing points) - once at startup")
-        print(f"  S/R Live          : Incremental updates per new candle - maintains processed-state")
-        print(f"  S/R Merging       : ENABLED (weighted avg by touches/strength, threshold={SR_MERGE_THRESHOLD*100:.2f}%)")
-        print(f"  S/R Reclassify    : ENABLED (fixes classification based on current price)")
-        print(f"  S/R Min Distance  : ENABLED ({MIN_SR_DISTANCE_PERCENT}% minimum separation - runs ITERATIVELY)")
-        print(f"  S/R Logging       : NEW → MERGED → RECLASSIFIED → FILTERED → FINAL (clean concise)")
+        print(f"  S/R Levels        : actual swing highs/lows only (never averaged)")
+        print(f"  S/R Strength      : ATR(14)-normalised reaction score, minimum {SR_MIN_SCORE:.0f}")
+        print(f"  S/R Consolidation : redundant same-zone levels removed, strongest swing kept")
+        print(f"  S/R History       : rebuilt from up to {CANDLE_LIMIT} closed candles (startup = live)")
         print(f"  S/R Breakout Mem  : broken levels are remembered for the confirmation candle")
-        print(f"  S/R Progress      : timestamp based (no freeze when the 500-candle store rolls over)")
         print(f"  Price Precision   : auto dp via smart_fmt() - supports micro-price alts")
         print(f"  GMAIL             : {'ENABLED' if self.notifier and self.notifier.enabled else 'DISABLED'} (non-blocking async send)")
         print(f"  Health Watchdog   : ENABLED (checks every {WATCHDOG_CHECK_INTERVAL // 60} min, "
