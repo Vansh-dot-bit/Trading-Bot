@@ -11,7 +11,9 @@ except AttributeError:
 #  1.  STANDARD LIBRARY IMPORTS
 # ================================================================
 import json
+import os
 import time
+import uuid
 import hmac
 import hashlib
 import logging
@@ -280,7 +282,7 @@ Risk %     : {risk_pct:.2f}%
 
 STRATEGY NOTES
 -----------------------------
-Stop Loss  : Triggers on CANDLE CLOSE
+Stop Loss  : Triggers on CANDLE CLOSE (plus exchange-side emergency SL)
 Take Profit: Triggers on PRICE TOUCH
 SuperTrend : Monitored post-entry"""
 
@@ -323,7 +325,7 @@ Mode       : {mode}
 TRADE DETAILS
 -----------------------------
 Entry Price: {smart_fmt(entry)}
-Exit Mode  : SuperTrend-based (no fixed TP)
+Exit Mode  : SuperTrend-based (no fixed TP; exchange emergency SL stays armed)
 
 SUPERTREND VALUES
 -----------------------------
@@ -400,13 +402,14 @@ Size       : {size} contracts
 
 ENTRY & EXIT LEVELS
 -----------------------------
-Entry      : {smart_fmt(entry)}
+Entry (fill): {smart_fmt(entry)}
 Stop Loss  : {smart_fmt(stop_loss)}
 Take Profit: {smart_fmt(take_profit)}
+Exchange SL: {smart_fmt(trade.get('exchange_sl'))}
 
 EXECUTION NOTES
 -----------------------------
-Stop Loss  : Triggers on CANDLE CLOSE
+Stop Loss  : Triggers on CANDLE CLOSE (exchange emergency SL armed beyond it)
 Take Profit: Triggers on PRICE TOUCH
 SuperTrend : Monitoring post-entry"""
 
@@ -439,6 +442,7 @@ TRADE DETAILS
 -----------------------------
 Entry       : {smart_fmt(entry)}
 Exit Price  : {smart_fmt(trade.get('exit_price') or entry)}
+Exit Source : {'ESTIMATED (not an exchange fill)' if trade.get('exit_estimated') else 'exchange fill'}
 
 RESULT
 -----------------------------
@@ -628,29 +632,27 @@ This alert will not repeat for the same ongoing issue for at least
 
         subject = f"[TRADE P&L] {direction_emoji} Balance {direction_text} - {diff_str}"
 
-        body = f"""TRADE P&L - DELTA EXCHANGE BALANCE REFRESH
+        body = f"""TRADE P&L - CAPITAL UPDATE
 -----------------------------
 Time          : {datetime.now(timezone.utc).isoformat()}
 Reason        : {reason}
 
 BALANCE CHANGE
 -----------------------------
-OLD Balance   : ${old_balance:,.2f}
-NEW Balance   : ${new_balance:,.2f}
+OLD Capital   : ${old_balance:,.2f}
+NEW Capital   : ${new_balance:,.2f}
 DIFFERENCE    : {diff_str}
 
 RESULT
 -----------------------------
-Trade P&L     : {diff_str}
 Classification: {result_label}
 
 STATUS
 -----------------------------
 Balance       : {direction_text}
-Source        : Delta Exchange (single source of truth)
-Note          : trading_capital has been updated to the new balance.
-                All risk, position sizing, and daily-loss calculations
-                now use the new balance."""
+Note          : trading_capital has been updated. When no other trade is open it
+                is re-synced to the Delta wallet balance; while other trades are
+                open it is adjusted by this trade's fill-based P&L only."""
 
         self._dispatch_async(subject, body)
         return True
@@ -1114,6 +1116,29 @@ STARTUP_WS_CONNECT_TIMEOUT = 30
 STARTUP_SUBSCRIBE_CONFIRM_TIMEOUT = 20
 STARTUP_LIVE_DATA_TIMEOUT = 60
 
+# ---------------- NEW in v15.0 (hardening) ----------------
+CLIENT_ID_PREFIX = "dbot"
+# Exchange-side emergency stop sits this many *stop distances* beyond the strategy
+# stop. The strategy's own candle-close stop still fires first in normal conditions;
+# the exchange stop only catches a dead bot / dropped feed / failed close.
+EMERGENCY_SL_EXTRA_STOP_MULT = 0.5
+# Reject a trade if the capped take-profit leaves reward < stop_distance * this value.
+MIN_ACCEPTABLE_RR = 1.0
+ORPHAN_SL_ATR_MULT = 2.0        # SL for a recovered/untracked position = entry -/+ 2*ATR(14)
+STATE_FILE = "bot_state.json"
+RECONCILE_INTERVAL = 30         # seconds between exchange-vs-local reconciliations
+CLOSE_RETRY_BASE_DELAY = 10
+CLOSE_RETRY_MAX_DELAY = 300
+CLOSE_ALERT_AFTER_ATTEMPTS = 3
+ORDER_VERIFY_ATTEMPTS = 4
+ORDER_VERIFY_DELAY = 1.5
+PROTECTION_MAX_ATTEMPTS = 3
+FLAT_CONFIRM_STRIKES = 2        # consecutive "exchange is flat" observations before finalising
+FLAT_MIN_TRADE_AGE = 15         # seconds a trade must exist before "flat" is believed
+REST_VERIFY_CLOSED_CANDLES = True
+REST_CANDLE_VERIFY_ATTEMPTS = 3
+CRITICAL_ALERT_COOLDOWN = 900
+
 
 # ================================================================
 #  8.  CONNECTION WARM-UP
@@ -1138,7 +1163,7 @@ class APIRequestHandler:
         self.session = requests.Session()
         self.session.headers.update({
             "Content-Type": "application/json",
-            "User-Agent": "python-DeltaBot/14.9",
+            "User-Agent": "python-DeltaBot/15.0",
             "Accept": "application/json",
             "Connection": "keep-alive",
         })
@@ -1171,7 +1196,12 @@ class APIRequestHandler:
 
     def request(self, method: str, endpoint: str, endpoint_type: str = "public",
                 params: dict = None, body: dict = None,
-                retry_count: int = 0) -> Optional[Dict]:
+                retry_count: int = 0, retry_network: bool = True,
+                return_errors: bool = False) -> Optional[Dict]:
+        """retry_network=False: a timeout/connection error is NOT retried (the request may
+        already have been executed) and is reported as {"unknown_outcome": True}.
+        return_errors=True: HTTP errors are returned as a dict with an "error" key instead of
+        None so callers can tell a rejection from an unknown outcome."""
         base_url = self._get_base_url(endpoint_type)
         url = base_url + endpoint
         headers = {}
@@ -1180,7 +1210,7 @@ class APIRequestHandler:
                 headers = self._sign_request(method, endpoint, params, body)
         except ValueError as e:
             _log("error", "API-REQ", f"Cannot sign request: {e}")
-            return None
+            return {"error": "no_credentials"} if return_errors else None
         if body and method.upper() != "GET":
             headers["Content-Type"] = "application/json"
         try:
@@ -1200,29 +1230,44 @@ class APIRequestHandler:
                 response_data = {"error": response.text}
             if response.status_code == 401:
                 _log("error", "AUTH", f"Authentication failed (401). Response: {response_data}")
-                return None
+                return ({"error": "auth_failed", "http_status": 401, "body": response_data}
+                        if return_errors else None)
             response.raise_for_status()
             return response_data
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            if not retry_network:
+                _log("error", "API-REQ",
+                     f"{method} {endpoint} network error ({exc}); NOT retried - outcome UNKNOWN, "
+                     f"caller must verify with the exchange.")
+                return {"error": "network_unknown", "unknown_outcome": True, "detail": str(exc)}
             if retry_count < MAX_RETRIES - 1:
                 _log("warning", "API-REQ",
                      f"{method} {endpoint} network error ({exc}); retrying "
                      f"({retry_count + 1}/{MAX_RETRIES - 1})...")
                 time.sleep(RETRY_DELAYS[retry_count])
-                return self.request(method, endpoint, endpoint_type, params, body, retry_count + 1)
+                return self.request(method, endpoint, endpoint_type, params, body,
+                                    retry_count + 1, retry_network, return_errors)
             _log("error", "API-REQ", f"{method} {endpoint} failed after {MAX_RETRIES} attempts: {exc}")
             return None
         except requests.exceptions.HTTPError as exc:
-            status = exc.response.status_code if exc.response else 0
+            status = exc.response.status_code if exc.response is not None else 0
             if status == 429 and retry_count < MAX_RETRIES - 1:
                 _log("warning", "API-REQ", f"{method} {endpoint} rate-limited (429); retrying...")
                 time.sleep(RETRY_DELAYS[retry_count])
-                return self.request(method, endpoint, endpoint_type, params, body, retry_count + 1)
+                return self.request(method, endpoint, endpoint_type, params, body,
+                                    retry_count + 1, retry_network, return_errors)
             _log("error", "API-REQ", f"{method} {endpoint} HTTP error {status}: {exc}")
+            if return_errors:
+                try:
+                    err_body = exc.response.json()
+                except Exception:
+                    err_body = {}
+                return {"error": "http_error", "http_status": status, "body": err_body,
+                        "unknown_outcome": status >= 500}
             return None
         except Exception as exc:
             _log_exc("API-REQ", f"Unexpected error on {method} {endpoint}: {exc}")
-            return None
+            return {"error": "exception", "detail": str(exc)} if return_errors else None
 
 
 # ================================================================
@@ -1536,15 +1581,11 @@ def check_short_signal_strategy_1(candles: List[dict]) -> Tuple[bool, Optional[d
 
 def check_short_signal_vol_expansion(candles: List[dict]) -> Tuple[bool, Optional[dict], str]:
     """
-    Volume Expansion SHORT — UPDATED:
+    Volume Expansion SHORT:
       - Requires one extra closed confirmation candle after the breakout candle.
-      - SHORT structure: [prev 21 candles] -> Breakout candle -> Confirmation candle
-        candles[-3] = breakout candle
-        candles[-2] = confirmation candle (must close BELOW breakout candle low)
-        candles[-1] = currently forming candle (never used)
-      - 21-candle lookback, repeated low detection (tolerance = VOL_EXP_TOLERANCE),
-        and volume expansion condition all unchanged.
-      - SL anchored to the breakout candle's HIGH (unchanged behavior).
+      - candles[-3] = breakout candle, candles[-2] = confirmation candle (must close BELOW
+        breakout candle low), candles[-1] = currently forming candle (never used).
+      - SL anchored to the breakout candle's HIGH.
     """
     lookback = VOL_EXP_LOOKBACK
     # Need: 21 prior + breakout + confirmation + forming = 24 candles
@@ -1578,7 +1619,7 @@ def check_short_signal_vol_expansion(candles: List[dict]) -> Tuple[bool, Optiona
     if breakout_candle["volume"] <= max_vol_prev:
         return False, None, ""
 
-    # NEW: confirmation candle must close BELOW the breakout candle's LOW
+    # confirmation candle must close BELOW the breakout candle's LOW
     if confirm_candle["close"] >= breakout_candle["low"]:
         return False, None, ""
 
@@ -1716,15 +1757,11 @@ def check_long_signal_strategy_1(candles: List[dict]) -> Tuple[bool, Optional[di
 
 def check_long_signal_vol_expansion(candles: List[dict]) -> Tuple[bool, Optional[dict], str]:
     """
-    Volume Expansion LONG — UPDATED:
+    Volume Expansion LONG:
       - Requires one extra closed confirmation candle after the breakout candle.
-      - LONG structure: [prev 21 candles] -> Breakout candle -> Confirmation candle
-        candles[-3] = breakout candle
-        candles[-2] = confirmation candle (must close ABOVE breakout candle high)
-        candles[-1] = currently forming candle (never used)
-      - 21-candle lookback, repeated high detection (tolerance = VOL_EXP_TOLERANCE),
-        and volume expansion condition all unchanged.
-      - SL anchored to the breakout candle's LOW (unchanged behavior).
+      - candles[-3] = breakout candle, candles[-2] = confirmation candle (must close ABOVE
+        breakout candle high), candles[-1] = currently forming candle (never used).
+      - SL anchored to the breakout candle's LOW.
     """
     lookback = VOL_EXP_LOOKBACK
     # Need: 21 prior + breakout + confirmation + forming = 24 candles
@@ -1758,7 +1795,7 @@ def check_long_signal_vol_expansion(candles: List[dict]) -> Tuple[bool, Optional
     if breakout_candle["volume"] <= max_vol_prev:
         return False, None, ""
 
-    # NEW: confirmation candle must close ABOVE the breakout candle's HIGH
+    # confirmation candle must close ABOVE the breakout candle's HIGH
     if confirm_candle["close"] <= breakout_candle["high"]:
         return False, None, ""
 
@@ -1861,11 +1898,6 @@ def check_long_signal_support_false_breakout(candles: List[dict], sr_manager: 'S
         return True, signal_candle, "SUPPORT_FALSE_BREAKOUT_REVERSAL_LONG"
 
     return False, None, ""
-
-
-# ================================================================
-#  13c. (removed: unused Doji / Engulfing / Range-Break strategies)
-# ================================================================
 
 
 # ================================================================
@@ -1998,9 +2030,12 @@ def find_swings(candles, s):
 
 def analyse_level(candles, atrs, start, price, side, cfg):
     """Walk forward from the formation swing and record every reaction.
-    side +1: price is above the level (support); -1: below (resistance)."""
+    side +1: price is above the level (support); -1: below (resistance).
+    v15: also records WHICH touches were successful rejections (success_idx) so the
+    zone-merge logic can count independent rejections correctly."""
     n = len(candles)
     reactions, touches, successes, fails, breaks = [], [], 0, 0, 0
+    success_idx = []
     last_good, i = start, start
     in_zone_lock = False
     while i < n:
@@ -2038,12 +2073,14 @@ def analyse_level(candles, atrs, start, price, side, cfg):
             reactions.append(min(best, cfg.reversal_cap_atr))
             if good:
                 successes, last_good = successes + 1, i
+                success_idx.append(i)
             else:
                 fails += 1
         in_zone_lock = True
         i += 1
     return {"reactions": reactions, "touch_idx": touches, "successes": successes,
-            "fails": fails, "breaks": breaks, "last_good": last_good}
+            "fails": fails, "breaks": breaks, "last_good": last_good,
+            "success_idx": success_idx}
 
 
 def score_level(st, cfg):
@@ -2060,7 +2097,10 @@ def score_level(st, cfg):
 
 
 def same_zone(weak, strong, cfg):
-    """Distance is judged against how far price actually reacts, then shared history."""
+    """Distance is judged against how far price actually reacts, then shared history.
+    v15 FIX: 'own' independent rejections are now counted from the weak level's own
+    successful-rejection candles that are NOT near any touch of the strong level.
+    (Old code subtracted a shared-TOUCH count from a SUCCESS count - mixed units.)"""
     gap = abs(weak["price"] - strong["price"])
     if gap > strong["_reach"]:
         return False                          # a full reaction fits between them
@@ -2068,12 +2108,14 @@ def same_zone(weak, strong, cfg):
     shared = sum(any(abs(a - b) <= w for b in strong["_touch_idx"]) for a in weak["_touch_idx"])
     if shared / max(len(weak["_touch_idx"]), 1) >= cfg.zone_overlap:
         return True                           # same market events
-    own = weak["_successes"] - shared
+    own = sum(1 for a in weak.get("_success_idx", [])
+              if not any(abs(a - b) <= w for b in strong["_touch_idx"]))
     return own < 2                            # 2+ separate rejections = independent
 
 
 def build_levels(candles, cfg=SRConfig()):
-    """Return (supports, resistances) from closed candles only."""
+    """Return (supports, resistances) from closed candles only. Prices are real swing
+    highs/lows and are never averaged or shifted."""
     candles = list(candles)[-cfg.history:]
     if len(candles) < cfg.min_candles:
         return [], []
@@ -2092,6 +2134,7 @@ def build_levels(candles, cfg=SRConfig()):
               "strength": strength, "touches": len(st["touch_idx"]), "age": age,
               "index": int(candles[idx]["time"]), "score": score,
               "_touch_idx": st["touch_idx"], "_successes": st["successes"],
+              "_success_idx": st["success_idx"],
               "_reach": statistics.median(st["reactions"]) * atrs[-1]}
         old = cands.get(price)
         if old is None or lv["score"] > old["score"]:
@@ -2317,12 +2360,21 @@ def round_to_tick(price: float, tick_size: float) -> float:
 #  19. DELTA REST CLIENT
 # ================================================================
 
+def _to_float(v) -> Optional[float]:
+    try:
+        f = float(v)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
 class DeltaREST:
     def __init__(self, api_key: str = "", api_secret: str = ""):
         self.api_key = api_key
         self.api_secret = api_secret
         self.request_handler = APIRequestHandler(api_key, api_secret)
         self._tick_sizes: Dict[str, float] = {}
+        self._contract_values: Dict[str, float] = {}
 
     def verify_account(self) -> Optional[dict]:
         result = self.request_handler.request("GET", "/v2/profile", endpoint_type="private")
@@ -2333,6 +2385,7 @@ class DeltaREST:
         return None
 
     def get_usd_balance(self) -> float:
+        """AVAILABLE balance (free margin). Used for order-size capping only."""
         result = self.request_handler.request("GET", "/v2/wallet/balances", endpoint_type="private")
         if result and "result" in result:
             for asset in result.get("result", []):
@@ -2341,6 +2394,18 @@ class DeltaREST:
                     _log("info", "BALANCE", f"Balance ({asset.get('asset_symbol')}) available: {bal:,.2f}")
                     return bal
         return 0.0
+
+    def get_wallet_balance(self) -> Optional[float]:
+        """TOTAL wallet balance (includes margin locked in open positions).
+        None when it cannot be read (distinct from a real 0)."""
+        result = self.request_handler.request("GET", "/v2/wallet/balances", endpoint_type="private")
+        if result and "result" in result:
+            for asset in result.get("result", []):
+                if asset.get("asset_symbol") in ("USDT", "USD"):
+                    val = _to_float(asset.get("balance", asset.get("available_balance")))
+                    if val is not None:
+                        return val
+        return None
 
     def fetch_product_map(self) -> Dict[str, int]:
         result = self.request_handler.request("GET", "/v2/products", endpoint_type="public")
@@ -2356,11 +2421,20 @@ class DeltaREST:
                         self._tick_sizes[sym] = float(tick_raw)
                     except (TypeError, ValueError):
                         self._tick_sizes[sym] = 0.01
+                    cv = _to_float(item.get("contract_value"))
+                    if cv and cv > 0:
+                        self._contract_values[sym] = cv
         return pmap
 
     def get_tick_size(self, symbol: str) -> float:
         return self._tick_sizes.get(symbol, 0.01)
 
+    def get_lot_size(self, symbol: str) -> Optional[float]:
+        """Exchange contract value (coins per contract) for this symbol, if known."""
+        cv = self._contract_values.get(symbol)
+        return cv if cv and cv > 0 else None
+
+    # ---------------- orders ----------------
     def get_order(self, order_id: int) -> Optional[dict]:
         result = self.request_handler.request(
             "GET", f"/v2/orders/{order_id}", endpoint_type="private"
@@ -2369,27 +2443,74 @@ class DeltaREST:
             return result["result"]
         return None
 
-    def wait_for_fill(self, order_id: int, symbol: str = "") -> Tuple[bool, int]:
-        deadline = time.time() + FILL_POLL_TIMEOUT
+    def get_order_by_client_id(self, client_order_id: str) -> Optional[dict]:
+        result = self.request_handler.request(
+            "GET", f"/v2/orders/client_order_id/{client_order_id}", endpoint_type="private"
+        )
+        if result and isinstance(result.get("result"), dict) and result["result"].get("id"):
+            return result["result"]
+        return None
+
+    def get_open_orders(self, product_id: int) -> Optional[List[dict]]:
+        result = self.request_handler.request(
+            "GET", "/v2/orders", endpoint_type="private",
+            params={"product_id": product_id, "states": "open,pending"},
+        )
+        if result and isinstance(result.get("result"), list):
+            return result["result"]
+        return None
+
+    @staticmethod
+    def _order_detail(order: Optional[dict], state: str = "") -> dict:
+        if not order:
+            return {"complete": False, "filled": 0, "avg_price": None, "state": state or "unknown"}
+        size = int(float(order.get("size", 0) or 0))
+        unfilled = int(float(order.get("unfilled_size", 0) or 0))
+        return {
+            "complete": order.get("state") == "closed" and unfilled == 0,
+            "filled": max(0, size - unfilled),
+            "avg_price": _to_float(order.get("average_fill_price")),
+            "state": order.get("state", state),
+        }
+
+    def wait_for_fill_detail(self, order_id: int, symbol: str = "",
+                              timeout: float = FILL_POLL_TIMEOUT) -> dict:
+        """Returns {'complete','filled','avg_price','state'} - 'filled' is the ACTUAL filled
+        quantity even when the order is partial/cancelled/timed out."""
+        deadline = time.time() + timeout
+        last = None
         while time.time() < deadline:
             order = self.get_order(order_id)
             if order is None:
                 time.sleep(FILL_POLL_INTERVAL)
                 continue
+            last = order
             state = order.get("state", "")
-            size = int(order.get("size", 0))
-            unfilled_size = int(order.get("unfilled_size", 0))
-            filled_size = size - unfilled_size
-            if state == "closed" and unfilled_size == 0:
-                return True, filled_size
-            if state in ("cancelled", "rejected"):
-                return False, 0
+            if state in ("closed", "cancelled", "rejected"):
+                return self._order_detail(order)
             time.sleep(FILL_POLL_INTERVAL)
-        return False, 0
+        det = self._order_detail(last, "timeout")
+        det["complete"] = False
+        det["state"] = "timeout"
+        return det
+
+    def wait_for_fill(self, order_id: int, symbol: str = "") -> Tuple[bool, int]:
+        det = self.wait_for_fill_detail(order_id, symbol)
+        return det["complete"], det["filled"]
+
+    def cancel_and_settle(self, order_id: int, product_id: int, symbol: str = "") -> dict:
+        """Cancel whatever is left of an order and return its FINAL fill state."""
+        self.cancel_order(order_id, product_id)
+        time.sleep(0.5)
+        return self.wait_for_fill_detail(order_id, symbol, timeout=6.0)
 
     def place_order(self, product_id: int, side: str, size: int,
                      order_type: str = "market_order",
-                     limit_price: Optional[float] = None) -> dict:
+                     limit_price: Optional[float] = None,
+                     reduce_only: bool = False,
+                     client_order_id: Optional[str] = None) -> dict:
+        """Single, NON-retrying order submission. A network timeout is reported as
+        {'unknown_outcome': True} - the order may or may not exist."""
         if side not in ("buy", "sell"):
             return {"error": "invalid_side"}
         if size < 1:
@@ -2398,32 +2519,80 @@ class DeltaREST:
                       "side": side, "order_type": order_type}
         if limit_price and order_type == "limit_order":
             body["limit_price"] = str(limit_price)
+        if reduce_only:
+            body["reduce_only"] = "true"
+        if client_order_id:
+            body["client_order_id"] = client_order_id
         result = self.request_handler.request(
-            "POST", "/v2/orders", endpoint_type="private", body=body
+            "POST", "/v2/orders", endpoint_type="private", body=body,
+            retry_network=False, return_errors=True,
         )
         return result or {"error": "no_response"}
+
+    def place_order_verified(self, product_id: int, side: str, size: int,
+                              client_order_id: str, reduce_only: bool = False,
+                              symbol: str = "") -> dict:
+        """Idempotent submission. Returns {'status': 'placed'|'rejected'|'unknown',
+        'order': dict|None, 'detail': ...}. On an unknown outcome the order is looked up by
+        its client_order_id (never blindly re-sent)."""
+        res = self.place_order(product_id, side, size, "market_order",
+                               reduce_only=reduce_only, client_order_id=client_order_id)
+        r = res.get("result") if isinstance(res, dict) else None
+        if isinstance(r, dict) and r.get("id"):
+            if r.get("state") == "rejected":
+                return {"status": "rejected", "order": r, "detail": "state=rejected"}
+            return {"status": "placed", "order": r, "detail": ""}
+        if res.get("error") and not res.get("unknown_outcome"):
+            return {"status": "rejected", "order": None, "detail": res}
+        _log("warning", "ORDER-VERIFY",
+             f"[{symbol}] order outcome UNKNOWN (client_order_id={client_order_id}); "
+             f"looking it up instead of re-sending")
+        for _ in range(ORDER_VERIFY_ATTEMPTS):
+            time.sleep(ORDER_VERIFY_DELAY)
+            o = self.get_order_by_client_id(client_order_id)
+            if o:
+                _log("info", "ORDER-VERIFY", f"[{symbol}] order FOUND by client id: id={o.get('id')} state={o.get('state')}")
+                if o.get("state") == "rejected":
+                    return {"status": "rejected", "order": o, "detail": "state=rejected"}
+                return {"status": "placed", "order": o, "detail": "recovered_by_client_id"}
+        return {"status": "unknown", "order": None, "detail": res}
+
+    def place_bracket(self, product_id: int, symbol: str = "",
+                       sl_price: Optional[float] = None,
+                       tp_price: Optional[float] = None) -> Tuple[bool, dict]:
+        """Exchange-side protective bracket for the open position (SL and/or TP)."""
+        tick_size = self.get_tick_size(symbol) if symbol else 0.01
+        body: Dict = {"product_id": product_id}
+        if sl_price and sl_price > 0:
+            body["stop_loss_order"] = {
+                "order_type": "market_order",
+                "stop_price": str(round_to_tick(sl_price, tick_size)),
+            }
+            body["bracket_stop_trigger_method"] = "last_traded_price"
+        if tp_price and tp_price > 0:
+            body["take_profit_order"] = {
+                "order_type": "limit_order",
+                "limit_price": str(round_to_tick(tp_price, tick_size)),
+            }
+            body["bracket_take_profit_trigger_method"] = "last_traded_price"
+        if len(body) == 1:
+            return False, {"error": "nothing_to_place"}
+        _log("info", "BRACKET",
+             f"Placing bracket: pid={product_id} sl={smart_fmt(sl_price) if sl_price else '-'} "
+             f"tp={smart_fmt(tp_price) if tp_price else '-'}")
+        result = self.request_handler.request(
+            "POST", "/v2/orders/bracket", endpoint_type="private", body=body, return_errors=True
+        ) or {"error": "no_response"}
+        return ("error" not in result), result
 
     def place_take_profit_only(self, product_id: int, tp_price: float, symbol: str = "") -> dict:
         if tp_price <= 0:
             return {"error": "invalid_tp_price"}
-        tick_size = self.get_tick_size(symbol) if symbol else 0.01
-        rounded_tp = round_to_tick(tp_price, tick_size)
-        body: Dict = {
-            "product_id": product_id,
-            "take_profit_order": {
-                "order_type": "limit_order",
-                "limit_price": str(rounded_tp),
-            },
-            "bracket_take_profit_trigger_method": "last_traded_price",
-        }
-        _log("info", "BRACKET-TP",
-             f"Placing bracket TP only: pid={product_id} tp={smart_fmt(rounded_tp)}")
-        result = self.request_handler.request(
-            "POST", "/v2/orders/bracket", endpoint_type="private", body=body
-        )
-        return result or {"error": "no_response"}
+        ok, res = self.place_bracket(product_id, symbol, tp_price=tp_price)
+        return res
 
     def cancel_bracket_tp(self, product_id: int) -> bool:
+        """Cancels the bracket orders (TP and SL) of this product's position."""
         try:
             result = self.request_handler.request(
                 "DELETE", "/v2/orders/bracket",
@@ -2431,10 +2600,10 @@ class DeltaREST:
                 body={"product_id": product_id},
             )
             if result and "error" not in result:
-                _log("info", "BRACKET-CANCEL", f"Bracket TP cancelled for product_id={product_id}")
+                _log("info", "BRACKET-CANCEL", f"Bracket cancelled for product_id={product_id}")
                 return True
         except Exception as e:
-            _log_exc("BRACKET-CANCEL", f"Failed to cancel bracket TP: {e}")
+            _log_exc("BRACKET-CANCEL", f"Failed to cancel bracket: {e}")
         return False
 
     def cancel_order(self, order_id: int, product_id: int) -> dict:
@@ -2443,6 +2612,43 @@ class DeltaREST:
             "DELETE", "/v2/orders", endpoint_type="private", body=body
         )
         return result or {"error": "no_response"}
+
+    # ---------------- positions ----------------
+    def get_position(self, product_id: int) -> Optional[dict]:
+        """{'size': signed int (+long/-short), 'entry_price': float|None}.
+        Returns None when the position could NOT be read (never confuse with flat)."""
+        result = self.request_handler.request(
+            "GET", "/v2/positions", endpoint_type="private", params={"product_id": product_id}
+        )
+        if result is None or "result" not in result or "error" in result:
+            return None
+        r = result["result"]
+        if not r:
+            return {"size": 0, "entry_price": None}
+        try:
+            size = int(float(r.get("size", 0) or 0))
+        except (TypeError, ValueError):
+            return None
+        return {"size": size, "entry_price": _to_float(r.get("entry_price")) or None}
+
+    def get_all_positions(self) -> Optional[Dict[int, dict]]:
+        """{product_id: {'size','entry_price','symbol'}} for all non-flat positions; None on failure."""
+        result = self.request_handler.request(
+            "GET", "/v2/positions/margined", endpoint_type="private"
+        )
+        if result is None or not isinstance(result.get("result"), list):
+            return None
+        out: Dict[int, dict] = {}
+        for p in result["result"]:
+            try:
+                pid = int(p.get("product_id"))
+                size = int(float(p.get("size", 0) or 0))
+            except (TypeError, ValueError):
+                continue
+            if size != 0:
+                out[pid] = {"size": size, "entry_price": _to_float(p.get("entry_price")) or None,
+                            "symbol": p.get("product_symbol") or (p.get("product") or {}).get("symbol")}
+        return out
 
     def get_top_symbols(self, product_map: Dict[str, int], mode: str = "volatile",
                          limit: int = 5, perp_only: bool = True) -> List[str]:
@@ -2464,6 +2670,7 @@ class DeltaREST:
         ranked.sort(reverse=True)
         return [s for _, s in ranked[:limit]]
 
+    # ---------------- candles ----------------
     def get_candles_with_retry(self, symbol: str, resolution: str = "1h",
                                 limit: int = CANDLE_LIMIT) -> List[dict]:
         candles = self.get_candles(symbol, resolution, limit, shift_candles=0)
@@ -2474,6 +2681,31 @@ class DeltaREST:
                 if candles:
                     break
         return candles
+
+    def _parse_history(self, result, candle_symbol: str) -> List[dict]:
+        if not result:
+            return []
+        try:
+            raw_result = result.get("result", [])
+            if isinstance(raw_result, dict):
+                for key in ("candles", "data", "ohlcv"):
+                    if key in raw_result:
+                        raw_result = raw_result[key]
+                        break
+            if not isinstance(raw_result, list) or not raw_result:
+                return []
+            candles = []
+            for row in raw_result:
+                candle = _parse_rest_candle_row(row, candle_symbol)
+                if candle and validate_candle(candle, candle_symbol):
+                    candles.append(candle)
+            dedup: Dict[int, dict] = {}
+            for c in candles:
+                dedup[c["time"]] = c
+            return sorted(dedup.values(), key=lambda x: x["time"])
+        except Exception as e:
+            _log_exc("CANDLES", f"Failed to parse candle response for {candle_symbol}: {e}")
+            return []
 
     def get_candles(self, symbol: str, resolution: str = "1h",
                      limit: int = CANDLE_LIMIT, shift_candles: int = 0) -> List[dict]:
@@ -2500,31 +2732,20 @@ class DeltaREST:
         result = self.request_handler.request(
             "GET", "/v2/history/candles", endpoint_type="public", params=params
         )
-        if not result:
-            return []
-        try:
-            raw_result = result.get("result", [])
-            if isinstance(raw_result, dict):
-                for key in ("candles", "data", "ohlcv"):
-                    if key in raw_result:
-                        raw_result = raw_result[key]
-                        break
-            if not isinstance(raw_result, list) or not raw_result:
-                return []
-            candles = []
-            for row in raw_result:
-                candle = _parse_rest_candle_row(row, candle_symbol)
-                if candle and validate_candle(candle, candle_symbol):
-                    candles.append(candle)
-            dedup: Dict[int, dict] = {}
-            for c in candles:
-                dedup[c["time"]] = c
-            candles = sorted(dedup.values(), key=lambda x: x["time"])
+        candles = self._parse_history(result, candle_symbol)
+        if candles:
             _log("info", "CANDLES", f"Loaded {len(candles)} candles for {candle_symbol}")
-            return candles
-        except Exception as e:
-            _log_exc("CANDLES", f"Failed to parse candle response for {candle_symbol}: {e}")
-            return []
+        return candles
+
+    def get_candles_range(self, symbol: str, resolution: str, start: int, end: int) -> List[dict]:
+        """Explicit [start, end] window (used to re-fetch one just-closed candle)."""
+        candle_symbol = to_candle_symbol(symbol)
+        params = {"resolution": resolution, "symbol": candle_symbol,
+                  "start": int(start), "end": int(end)}
+        result = self.request_handler.request(
+            "GET", "/v2/history/candles", endpoint_type="public", params=params
+        )
+        return self._parse_history(result, candle_symbol)
 
     def set_leverage(self, product_id: int, leverage: int) -> bool:
         body = {"leverage": str(leverage)}
@@ -2534,14 +2755,16 @@ class DeltaREST:
         )
         return bool(result and "result" in result)
 
-    def close_position(self, product_id: int, size: int, side: str = "buy") -> dict:
-        return self.place_order(
-            product_id=product_id, side=side, size=size, order_type="market_order"
-        )
+    def close_position(self, product_id: int, size: int, side: str = "buy",
+                        client_order_id: Optional[str] = None, symbol: str = "") -> dict:
+        """ALWAYS reduce-only: a close can never open or flip a position."""
+        cid = client_order_id or f"{CLIENT_ID_PREFIX}-close-{uuid.uuid4().hex[:16]}"
+        return self.place_order_verified(product_id, side, size, cid,
+                                         reduce_only=True, symbol=symbol)
 
 
 # ================================================================
-#  20. POSITION SIZER  (uses user-provided lot size)
+#  20. POSITION SIZER  (symbol-specific lot size passed by the caller)
 # ================================================================
 
 def compute_position_size(entry_price: float, stop_loss_price: float,
@@ -2625,14 +2848,22 @@ def compute_take_profit(entry_price: float, stop_loss_price: float,
 # ================================================================
 
 class DailyLossTracker:
+    """Realised daily loss + (optionally) current open-position loss vs a limit that is
+    fixed from the day's STARTING capital (it no longer drifts as capital changes)."""
+
     def __init__(self, trading_capital: float, limit_pct: float,
                  notifier: Optional[GmailNotifier] = None):
         self.trading_capital = trading_capital
         self.limit_pct = limit_pct
         self.daily_loss_usd = 0.0
+        self.day_start_capital = trading_capital
         self._day = datetime.now(timezone.utc).date()
         self._lock = threading.Lock()
         self.notifier = notifier
+        # callable() -> current unrealised LOSS (positive USD) of all open trades
+        self.open_loss_provider = None
+        self._warned = False
+        self._limit_notified = False
 
     def _check_day_rollover(self) -> None:
         today = datetime.now(timezone.utc).date()
@@ -2640,18 +2871,36 @@ class DailyLossTracker:
             _log("info", "DAILY-LOSS", f"New day {today} - resetting daily loss counter")
             self.daily_loss_usd = 0.0
             self._day = today
+            self.day_start_capital = self.trading_capital
+            self._warned = False
+            self._limit_notified = False
+
+    def _limit(self) -> float:
+        return self.day_start_capital * self.limit_pct
+
+    def _open_loss(self) -> float:
+        if self.open_loss_provider is None:
+            return 0.0
+        try:
+            return max(0.0, float(self.open_loss_provider()))
+        except Exception as e:
+            _log("warning", "DAILY-LOSS", f"open-loss provider failed (ignored): {e}")
+            return 0.0
 
     def update_capital(self, new_capital: float) -> None:
         with self._lock:
             old_capital = self.trading_capital
             self.trading_capital = new_capital
+            if self.day_start_capital <= 0:
+                self.day_start_capital = new_capital
             _log("info", "DAILY-LOSS",
-                 f"Trading capital reference updated: ${old_capital:,.2f} -> ${new_capital:,.2f}")
+                 f"Trading capital reference updated: ${old_capital:,.2f} -> ${new_capital:,.2f} "
+                 f"(today's limit stays based on day-start capital ${self.day_start_capital:,.2f})")
 
     def update_with_realized_pnl(self, realized_pnl: float) -> None:
         with self._lock:
             self._check_day_rollover()
-            limit = self.trading_capital * self.limit_pct
+            limit = self._limit()
             if realized_pnl < 0:
                 loss_amount = abs(realized_pnl)
                 self.daily_loss_usd += loss_amount
@@ -2662,28 +2911,60 @@ class DailyLossTracker:
                 self.daily_loss_usd = max(0.0, self.daily_loss_usd - profit_amount)
                 _log("info", "DAILY-LOSS",
                      f"Trade-derived profit: ${profit_amount:.2f} | Daily loss total reduced to: ${self.daily_loss_usd:.2f} / ${limit:.2f}")
-            if limit > 0 and self.notifier and self.daily_loss_usd >= limit * 0.8:
-                self.notifier.send_daily_loss_warning(self.daily_loss_usd, limit)
-            if limit > 0 and self.notifier and self.daily_loss_usd >= limit:
-                self.notifier.send_daily_limit_hit(self.daily_loss_usd, limit)
+            if limit > 0 and self.notifier:
+                if self.daily_loss_usd >= limit and not self._limit_notified:
+                    self._limit_notified = True
+                    self.notifier.send_daily_limit_hit(self.daily_loss_usd, limit)
+                elif self.daily_loss_usd >= limit * 0.8 and not self._warned:
+                    self._warned = True
+                    self.notifier.send_daily_loss_warning(self.daily_loss_usd, limit)
 
     def is_limit_reached(self) -> bool:
         with self._lock:
             self._check_day_rollover()
-            limit = self.trading_capital * self.limit_pct
+            limit = self._limit()
             if limit <= 0:
                 return False
-            if self.daily_loss_usd >= limit:
-                _log("error", "DAILY-LOSS", f"DAILY LOSS LIMIT REACHED: ${self.daily_loss_usd:.2f} >= ${limit:.2f}")
+            open_loss = self._open_loss()
+            total = self.daily_loss_usd + open_loss
+            if total >= limit:
+                _log("error", "DAILY-LOSS",
+                     f"DAILY LOSS LIMIT REACHED: realised ${self.daily_loss_usd:.2f} + open "
+                     f"${open_loss:.2f} = ${total:.2f} >= ${limit:.2f}")
+                if self.notifier and not self._limit_notified:
+                    self._limit_notified = True
+                    self.notifier.send_daily_limit_hit(total, limit)
                 return True
             return False
 
     def status(self) -> str:
         with self._lock:
             self._check_day_rollover()
-            limit = self.trading_capital * self.limit_pct
-            pct = (self.daily_loss_usd / limit * 100) if limit > 0 else 0
-            return f"Daily loss: ${self.daily_loss_usd:.2f} / ${limit:.2f} ({pct:.1f}%)"
+            limit = self._limit()
+            open_loss = self._open_loss()
+            total = self.daily_loss_usd + open_loss
+            pct = (total / limit * 100) if limit > 0 else 0
+            return (f"Daily loss: ${total:.2f} / ${limit:.2f} ({pct:.1f}%) "
+                    f"[realised ${self.daily_loss_usd:.2f} + open ${open_loss:.2f}]")
+
+    def export_state(self) -> dict:
+        with self._lock:
+            return {"day": self._day.isoformat(), "daily_loss_usd": self.daily_loss_usd,
+                    "day_start_capital": self.day_start_capital}
+
+    def import_state(self, data: dict) -> None:
+        with self._lock:
+            try:
+                if data.get("day") == datetime.now(timezone.utc).date().isoformat():
+                    self.daily_loss_usd = float(data.get("daily_loss_usd", 0.0))
+                    dsc = float(data.get("day_start_capital", 0.0))
+                    if dsc > 0:
+                        self.day_start_capital = dsc
+                    _log("info", "DAILY-LOSS",
+                         f"Restored today's counters after restart: loss=${self.daily_loss_usd:.2f}, "
+                         f"day-start capital=${self.day_start_capital:,.2f}")
+            except Exception as e:
+                _log("warning", "DAILY-LOSS", f"Could not restore daily-loss state: {e}")
 
 
 # ================================================================
@@ -2705,6 +2986,7 @@ Z_RSI_UPPER = RSI_OVERBOUGHT  # Same upper RSI threshold as main RSI strategies
 Z_RSI_LOWER = RSI_OVERSOLD    # Same lower RSI threshold as main RSI strategies
 Z_RSI_OVERSOLD_BLOCK = 24.0   # No RSI-based LONG entries below this level
 Z_STRATEGY_NAME = "SINGLE_COIN_MEAN_REVERSION"
+RECOVERED_STRATEGY_NAME = "RECOVERED_POSITION"
 
 
 def calculate_price_zscore(candles: List[dict], lookback: int = Z_LOOKBACK) -> Optional[dict]:
@@ -2758,6 +3040,7 @@ class TradingBot:
         self.enable_mean_reversion = bool(config.get("enable_mean_reversion", False))
         self.enable_volume_expansion = bool(config.get("enable_volume_expansion", False))
         self.enable_false_breakout = bool(config.get("enable_false_breakout", False))
+        self.state_file = config.get("state_file", STATE_FILE)
         self._z_last_eval_time: Dict[str, int] = {}
         self.false_breakout_proximity_pct = max(
             0.0, float(config.get("false_breakout_proximity_pct", FALSE_BREAKOUT_PROXIMITY_PCT))
@@ -2802,6 +3085,8 @@ class TradingBot:
         self._candle_locks: Dict[str, threading.Lock] = {}
 
         self._post_exit_cooldown: Dict[str, int] = {}
+        # closed-candle time at which the exit happened; that candle never counts as cooldown
+        self._cooldown_start_time: Dict[str, int] = {}
 
         self._trade_lock = threading.Lock()
         self.active_trades: Dict[str, dict] = {}
@@ -2812,12 +3097,15 @@ class TradingBot:
         self.signals: List[dict] = []
         self.sl_events: List[dict] = []
         self.tp_events: List[dict] = []
+        self._signal_dedupe: Dict[Tuple, float] = {}
+        self._lot_warned: set = set()
 
         self.daily_loss_tracker = DailyLossTracker(
             trading_capital=self.trading_capital,
             limit_pct=self.daily_loss_limit_pct,
             notifier=notifier,
         )
+        self.daily_loss_tracker.open_loss_provider = self._open_loss_usd
 
         self.running = False
         self.ws_manager: Optional[DeltaWebSocket] = None
@@ -2830,6 +3118,7 @@ class TradingBot:
         self._active_watchdog_issues: Dict[str, float] = {}
         self._watchdog_thread: Optional[threading.Thread] = None
         self._watchdog_stop = threading.Event()
+        self._reconcile_thread: Optional[threading.Thread] = None
 
         self._symbol_error_counts: Dict[str, int] = {}
 
@@ -2854,9 +3143,162 @@ class TradingBot:
         self._symbols_with_live_data: set = set()
         self._readiness_lock = threading.Lock()
 
+        self._critical_alert_times: Dict[str, float] = {}
+        self._state_lock = threading.Lock()
+
         self.on_signal_callback = None
         self.on_trade_callback = None
         self.on_log_callback = None
+
+    # ================================================================
+    #  HELPERS: ids, lot size, alerts, open-loss
+    # ================================================================
+    def _new_client_id(self, kind: str) -> str:
+        return f"{CLIENT_ID_PREFIX}-{kind}-{uuid.uuid4().hex[:16]}"
+
+    def _lot_for(self, symbol: str) -> float:
+        """Coins per contract for THIS symbol. The exchange contract value wins (the single
+        global user lot size is only correct for one symbol); user value is the fallback."""
+        ex = self.rest.get_lot_size(symbol)
+        if ex and ex > 0:
+            if (self.user_lot_size > 0 and abs(ex - self.user_lot_size) > 1e-12
+                    and symbol not in self._lot_warned):
+                self._lot_warned.add(symbol)
+                self._log("warning", "LOT-SIZE",
+                          f"[{symbol}] exchange contract_value={ex} differs from the configured "
+                          f"lot size {self.user_lot_size}; using the exchange value for this symbol.")
+            return ex
+        return self.user_lot_size
+
+    def _critical_alert(self, key: str, subject: str, body: str) -> None:
+        """Log at ERROR and email (de-duplicated per key) - used for manual-intervention events."""
+        self._log("error", "CRITICAL", f"{subject} | {body.replace(chr(10), ' | ')}")
+        now = time.time()
+        last = self._critical_alert_times.get(key, 0.0)
+        if now - last < CRITICAL_ALERT_COOLDOWN:
+            return
+        self._critical_alert_times[key] = now
+        if self.notifier:
+            try:
+                self.notifier.send_custom_alert(f"[CRITICAL] {subject}", body)
+            except Exception as e:
+                _log_exc("CRITICAL", f"alert send failed: {e}")
+
+    def _last_price(self, symbol: str) -> Optional[float]:
+        forming = self._forming_candle.get(symbol)
+        if forming:
+            return float(forming["close"])
+        store = self.candle_store.get(symbol)
+        if store:
+            try:
+                return float(store[-1]["close"])
+            except Exception:
+                return None
+        return None
+
+    def _open_loss_usd(self) -> float:
+        """Current unrealised LOSS (positive USD) summed over open trades. Open profits are not
+        netted (conservative)."""
+        total = 0.0
+        for sym, t in list(self.active_trades.items()):
+            if not isinstance(t, dict) or t.get("_reserved"):
+                continue
+            px = self._last_price(sym)
+            entry = t.get("entry")
+            size = t.get("size") or 0
+            if px is None or not entry or size <= 0:
+                continue
+            lot = float(t.get("lot_size") or self.user_lot_size or 0.0)
+            sign = 1.0 if t.get("direction") == "LONG" else -1.0
+            pnl = (px - float(entry)) * sign * size * lot
+            if pnl < 0:
+                total += -pnl
+        return total
+
+    # ================================================================
+    #  STATE PERSISTENCE (restart recovery)
+    # ================================================================
+    @staticmethod
+    def _jsonable_trade(trade: dict) -> dict:
+        return {k: v for k, v in trade.items() if not k.startswith("_")}
+
+    def _save_state(self) -> None:
+        try:
+            with self._state_lock:
+                with self._trade_lock:
+                    trades = {s: self._jsonable_trade(t) for s, t in self.active_trades.items()
+                              if isinstance(t, dict) and not t.get("_reserved")}
+                with self._sr_breakout_lock:
+                    pending_sr = [[list(k), dict(v)] for k, v in self._pending_sr_breakouts.items()]
+                with self._false_breakout_lock:
+                    pending_fb = [[list(k), dict(v)] for k, v in self._pending_false_breakouts.items()]
+                    used_fb = [list(k) for k in self._used_false_breakout_levels]
+                    seen_fb = [list(k) for k in self._seen_false_breakout_levels]
+                state = {
+                    "version": 2, "paper": self.paper,
+                    "saved_at": datetime.now(timezone.utc).isoformat(),
+                    "timeframe": self.timeframe,
+                    "active_trades": trades,
+                    "cooldowns": dict(self._post_exit_cooldown),
+                    "cooldown_start": dict(self._cooldown_start_time),
+                    "pending_sr": pending_sr, "pending_fb": pending_fb,
+                    "used_fb": used_fb, "seen_fb": seen_fb,
+                    "daily": self.daily_loss_tracker.export_state(),
+                }
+                tmp = self.state_file + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(state, fh, default=str)
+                os.replace(tmp, self.state_file)
+        except Exception as e:
+            _log_exc("STATE", f"could not persist state (bot continues): {e}")
+
+    def _load_state(self) -> None:
+        try:
+            if not os.path.exists(self.state_file):
+                return
+            with open(self.state_file, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+        except Exception as e:
+            self._log("error", "STATE", f"state file unreadable ({e}); starting without it")
+            return
+        if st.get("paper") != self.paper or st.get("timeframe") != self.timeframe:
+            self._log("warning", "STATE",
+                      "state file belongs to a different mode/timeframe - ignored "
+                      "(exchange reconciliation still runs in live mode).")
+            return
+        restored = 0
+        with self._trade_lock:
+            for sym, t in (st.get("active_trades") or {}).items():
+                if sym in self.symbols and sym not in self.active_trades and isinstance(t, dict):
+                    t["flat_strikes"] = 0
+                    # Brackets may have been lost/changed while offline: never trust the saved
+                    # flag - the reconcile step must re-arm the exchange stop-loss.
+                    t["protected"] = bool(self.paper)
+                    t.pop("_closing", None)
+                    self.active_trades[sym] = t
+                    restored += 1
+        for sym, v in (st.get("cooldowns") or {}).items():
+            if sym in self.symbols:
+                self._post_exit_cooldown[sym] = int(v)
+        for sym, v in (st.get("cooldown_start") or {}).items():
+            if sym in self.symbols:
+                self._cooldown_start_time[sym] = int(v)
+        with self._sr_breakout_lock:
+            for k, v in (st.get("pending_sr") or []):
+                if k and k[0] in self.symbols:
+                    self._pending_sr_breakouts[tuple(k)] = v
+        with self._false_breakout_lock:
+            for k, v in (st.get("pending_fb") or []):
+                if k and k[0] in self.symbols:
+                    self._pending_false_breakouts[tuple(k)] = v
+            self._used_false_breakout_levels |= {tuple(k) for k in st.get("used_fb", [])}
+            self._seen_false_breakout_levels |= {tuple(k) for k in st.get("seen_fb", [])}
+        self.daily_loss_tracker.import_state(st.get("daily") or {})
+        self._log("info", "STATE",
+                  f"state restored: {restored} trade record(s), "
+                  f"{len(self._pending_sr_breakouts)} pending S/R breakout(s), "
+                  f"{len(self._pending_false_breakouts)} pending false-breakout(s); "
+                  f"saved_at={st.get('saved_at')}")
 
     def _register_false_breakout_level(self, symbol: str, signal_candle: dict,
                                        strategy_name: str, direction: str) -> None:
@@ -2898,6 +3340,7 @@ class TradingBot:
                   f"[{symbol}] {strategy_name}: marked {direction} level {smart_fmt(level)}; "
                   "progressive validation requires 3 consecutive closed candles: the 1st beyond the level, "
                   f"each next one {'higher' if direction == 'LONG' else 'lower'} than the previous close.")
+        self._save_state()
         if self.notifier:
             self.notifier.send_custom_alert(
                 f"[FALSE-BREAKOUT MARKED] {symbol} {direction} - {smart_fmt(level)}",
@@ -2949,6 +3392,16 @@ class TradingBot:
                 side = item["level_type"]
                 direction = item["direction"]
                 break_close = float(item.get("break_close", level))
+
+                # v15: the confirmation must be the ADJACENT candle. If candles were missed
+                # (gap/outage) the setup is stale and must not trade on a later candle.
+                if candle_time - int(item.get("detection_time", 0)) > int(self._tf.secs * 1.5):
+                    self._log("warning", "S/R-BREAKOUT",
+                              f"[{symbol}] pending {item['strategy']} at {smart_fmt(level)} expired: "
+                              f"confirmation candle t={candle_time} is not adjacent to break candle "
+                              f"t={item.get('detection_time')} (missed candles).")
+                    continue
+
                 confirmed = (
                     close < break_close if side == "SUPPORT"
                     else close > break_close
@@ -3417,145 +3870,243 @@ class TradingBot:
             except Exception as e:
                 _log_exc("LOG-CALLBACK", f"on_log_callback raised: {e}")
 
+    # ================================================================
+    #  CLOSING TRADES  (exchange-verified, reduce-only, never forgets a failed close)
+    # ================================================================
     def _close_trade(self, symbol: str, trade: dict, reason: str,
                       exit_price: Optional[float] = None) -> None:
         # Atomically claim the close so two threads can never close the same trade twice.
         with self._trade_lock:
             if self.active_trades.get(symbol) is not trade or trade.get("_closing"):
                 return
+            if trade.get("close_failed") and time.time() < float(trade.get("next_close_retry", 0)):
+                return   # a previous close failed; honour the retry back-off
             trade["_closing"] = True
-        self._close_trade_impl(symbol, trade, reason, exit_price)
+        try:
+            self._close_trade_impl(symbol, trade, reason, exit_price)
+        finally:
+            with self._trade_lock:
+                trade.pop("_closing", None)
+
+    def _local_exit_estimate(self, symbol: str, trade: dict, reason: str,
+                              exit_price: Optional[float]) -> Optional[float]:
+        if exit_price is not None and exit_price > 0:
+            return float(exit_price)
+        if reason == "TAKE_PROFIT" and trade.get("take_profit"):
+            return float(trade["take_profit"])
+        if reason == "STOP_LOSS" and trade.get("stop_loss"):
+            return float(trade["stop_loss"])
+        store = self.candle_store.get(symbol)
+        if store:
+            return float(list(store)[-1]["close"])
+        return None
 
     def _close_trade_impl(self, symbol: str, trade: dict, reason: str,
                       exit_price: Optional[float] = None) -> None:
         try:
-            entry = trade["entry"]
             direction = trade.get("direction", "SHORT")
-            size = trade.get("size", 0)
-
             _log("info", "TRADE-CLOSE", f"Closing trade: {symbol} {direction} | Reason: {reason}")
+            local_exit = self._local_exit_estimate(symbol, trade, reason, exit_price)
 
-            local_exit_price: Optional[float] = None
-            if exit_price is not None and exit_price > 0:
-                local_exit_price = float(exit_price)
-            elif reason == "TAKE_PROFIT" and trade.get("take_profit"):
-                local_exit_price = float(trade["take_profit"])
-            elif reason == "STOP_LOSS" and trade.get("stop_loss"):
-                local_exit_price = float(trade["stop_loss"])
-            else:
-                store = self.candle_store.get(symbol)
-                if store:
-                    local_exit_price = float(list(store)[-1]["close"])
+            if self.paper:
+                self._finalize_closed_trade(symbol, trade, reason, local_exit, estimated=True)
+                return
 
-            balance_before_entry = trade.get("balance_before_entry")
-            if balance_before_entry is None or balance_before_entry <= 0:
-                with self._capital_lock:
-                    balance_before_entry = self.trading_capital
-                _log("warning", "TRADE-CLOSE",
-                     f"[{symbol}] 'balance_before_entry' was missing on the trade record - "
-                     f"falling back to current trading_capital ${balance_before_entry:,.2f}")
-
-            close_succeeded = True
-            if not self.paper:
+            res = self._exchange_close(symbol, trade)
+            status = res.get("status")
+            if status in ("closed", "already_flat"):
+                fill_px = res.get("exit_price")
                 pid = trade.get("product_id")
-                if pid and size > 0:
-                    close_side = "buy" if direction == "SHORT" else "sell"
-                    close_result = self.rest.close_position(pid, size, side=close_side)
-                    if not close_result or "error" in close_result:
-                        close_succeeded = False
-                        _log("error", "TRADE-CLOSE",
-                             f"[{symbol}] exchange close order FAILED: {close_result}")
-                    else:
-                        _log("info", "TRADE-CLOSE",
-                             f"Closed position on Delta: product_id={pid}, size={size}, side={close_side}")
-                        time.sleep(2)
+                if pid:
+                    # leftover bracket orders must not survive the position
+                    self.rest.cancel_bracket_tp(pid)
+                if status == "already_flat":
+                    self._log("warning", "TRADE-CLOSE",
+                              f"[{symbol}] exchange position was already flat (exchange TP/SL "
+                              f"or manual close) - NO close order sent; finalising local record.")
+                self._finalize_closed_trade(
+                    symbol, trade, reason, fill_px if fill_px else local_exit,
+                    estimated=not bool(fill_px))
+                return
 
-            trade_pnl = 0.0
-            final_balance: Optional[float] = None
+            # ---- the exchange close FAILED: keep the record, keep protection, retry, alert ----
+            attempts = int(trade.get("close_attempts", 0)) + 1
+            delay = min(CLOSE_RETRY_BASE_DELAY * (2 ** (attempts - 1)), CLOSE_RETRY_MAX_DELAY)
+            trade["close_attempts"] = attempts
+            trade["close_failed"] = True
+            trade["close_pending_reason"] = reason
+            trade["close_exit_hint"] = local_exit
+            trade["next_close_retry"] = time.time() + delay
+            self._log("error", "TRADE-CLOSE",
+                      f"[{symbol}] exchange close FAILED (attempt {attempts}): {res.get('detail')}. "
+                      f"Local trade record KEPT, exchange SL stays armed, retry in {delay}s.")
+            if attempts >= CLOSE_ALERT_AFTER_ATTEMPTS:
+                self._critical_alert(
+                    f"CLOSE_FAILED_{symbol}",
+                    f"{symbol} {direction} could NOT be closed ({attempts} attempts)",
+                    f"Symbol: {symbol}\nDirection: {direction}\nReason requested: {reason}\n"
+                    f"Last error: {res.get('detail')}\n"
+                    f"The position is still tracked and protected by the exchange stop-loss "
+                    f"({smart_fmt(trade.get('exchange_sl'))}). The bot keeps retrying every "
+                    f"{CLOSE_RETRY_MAX_DELAY}s max. MANUAL CHECK RECOMMENDED.")
+            self._save_state()
+        except Exception as e:
+            _log_exc("TRADE-CLOSE",
+                     f"Unexpected error while closing {symbol} - trade record KEPT for retry: {e}")
+            trade["close_failed"] = True
+            trade["close_attempts"] = int(trade.get("close_attempts", 0)) + 1
+            trade["close_pending_reason"] = reason
+            trade["next_close_retry"] = time.time() + CLOSE_RETRY_BASE_DELAY
 
-            if not self.paper:
-                if not close_succeeded:
-                    _log("error", "TRADE-CLOSE",
-                         f"[{symbol}] skipping trade P&L because the close order failed. "
-                         f"Daily Loss Tracker will NOT be updated for this trade. "
-                         f"Manual intervention required.")
-                else:
-                    final_balance = self.rest.get_usd_balance()
-                    if final_balance is None or final_balance <= 0:
-                        _log("error", "TRADE-CLOSE",
-                             f"[{symbol}] could not fetch a valid post-close balance "
-                             f"(got {final_balance}). Trade P&L will NOT be recorded "
-                             f"for this trade. Manual verification required.")
-                    else:
-                        trade_pnl = final_balance - balance_before_entry
+    def _exchange_close(self, symbol: str, trade: dict) -> dict:
+        """Verify the REAL exchange position, close it with reduce-only market orders and
+        confirm it is flat. Returns {'status': 'closed'|'already_flat'|'failed', ...}."""
+        pid = trade.get("product_id")
+        if not pid:
+            return {"status": "failed", "detail": "no product_id on trade record"}
+        direction = trade.get("direction", "SHORT")
+        local_size = int(trade.get("size") or 0)
+        priced_notional, priced_qty, total_filled = 0.0, 0, 0
 
-                        _log("info", "TRADE-CLOSE",
-                             f"Trade P&L for {symbol}: "
-                             f"OLD=${balance_before_entry:,.2f} | "
-                             f"NEW=${final_balance:,.2f} | "
-                             f"TradePnL=${trade_pnl:,.2f}")
+        for attempt in range(1, 4):
+            pos = self.rest.get_position(pid)
+            if pos is None:
+                return {"status": "failed", "detail": "exchange position could not be read"}
+            actual = int(pos["size"])
+            if actual == 0:
+                px = (priced_notional / priced_qty) if priced_qty > 0 else None
+                return {"status": "closed" if total_filled > 0 else "already_flat",
+                        "exit_price": px, "filled": total_filled}
+            actual_dir = "LONG" if actual > 0 else "SHORT"
+            if actual_dir != direction:
+                self._critical_alert(
+                    f"DIR_MISMATCH_{symbol}",
+                    f"{symbol} position direction mismatch",
+                    f"Local trade says {direction} but the exchange holds {actual} contracts "
+                    f"({actual_dir}). NO close order sent (it could flip the position). "
+                    f"Manual intervention required.")
+                return {"status": "failed", "detail": f"direction mismatch local={direction} exchange={actual}"}
+            size = abs(actual)
+            if local_size > 0 and size > local_size:
+                self._critical_alert(
+                    f"EXTRA_SIZE_{symbol}",
+                    f"{symbol} exchange position larger than tracked size",
+                    f"Exchange={size} contracts, bot-tracked={local_size}. Closing only the tracked "
+                    f"{local_size}; the remainder stays open and unmanaged. Check manually.")
+                size = local_size
+            side = "buy" if direction == "SHORT" else "sell"
+            cid = self._new_client_id("close")
+            r = self.rest.close_position(pid, size, side, client_order_id=cid, symbol=symbol)
+            st = r.get("status")
+            if st == "rejected":
+                self._log("error", "TRADE-CLOSE", f"[{symbol}] close order rejected (attempt {attempt}): {r.get('detail')}")
+                time.sleep(1.0)
+                continue
+            if st == "unknown":
+                # Do NOT blindly resend: re-read the position first (loop top). reduce-only
+                # guarantees a duplicate can only ever reduce, never reverse.
+                self._log("warning", "TRADE-CLOSE", f"[{symbol}] close order outcome unknown - re-checking position")
+                time.sleep(2.0)
+                continue
+            order = r.get("order") or {}
+            oid = order.get("id")
+            det = self.rest.wait_for_fill_detail(oid, symbol) if oid else {"complete": False, "filled": 0, "avg_price": None}
+            if not det["complete"] and oid:
+                det = self.rest.cancel_and_settle(oid, pid, symbol)
+            f, px = int(det.get("filled", 0)), det.get("avg_price")
+            if f > 0:
+                total_filled += f
+                if px:
+                    priced_notional += f * px
+                    priced_qty += f
+        time.sleep(0.5)
+        pos = self.rest.get_position(pid)
+        if pos is not None and int(pos["size"]) == 0:
+            px = (priced_notional / priced_qty) if priced_qty > 0 else None
+            return {"status": "closed", "exit_price": px, "filled": total_filled}
+        remaining = abs(int(pos["size"])) if pos is not None else None
+        if remaining:
+            trade["size"] = remaining     # keep tracking what is really left
+        return {"status": "failed",
+                "detail": f"position not flat after close attempts (remaining={remaining})"}
 
-                        with self._capital_lock:
-                            self.trading_capital = final_balance
-                            self.daily_loss_tracker.update_capital(final_balance)
-
-                        if self.notifier:
-                            try:
-                                self.notifier.send_capital_update(
-                                    old_balance=balance_before_entry,
-                                    new_balance=final_balance,
-                                    reason=f"TRADE_CLOSED_{reason}",
-                                )
-                            except Exception as e:
-                                _log_exc("TRADE-CLOSE", f"Failed to send capital update email after close: {e}")
+    def _finalize_closed_trade(self, symbol: str, trade: dict, reason: str,
+                                exit_price: Optional[float], estimated: bool = False) -> None:
+        """Book P&L (fill-based), update capital/daily loss, notify, clean up, start cooldown."""
+        try:
+            entry = float(trade["entry"])
+            direction = trade.get("direction", "SHORT")
+            size = int(trade.get("size_original") or trade.get("size") or 0)
+            lot = float(trade.get("lot_size") or self._lot_for(symbol))
+            sign = 1.0 if direction == "LONG" else -1.0
+            if exit_price and exit_price > 0 and size > 0:
+                trade_pnl = (float(exit_price) - entry) * sign * size * lot
             else:
-                _log("info", "TRADE-CLOSE",
-                     f"PAPER mode - no exchange balance available; trade PnL recorded "
-                     f"as $0.00 for the Daily Loss Tracker for {symbol}.")
+                trade_pnl = 0.0
+            balance_before_entry = trade.get("balance_before_entry")
+            with self._capital_lock:
+                old_cap = self.trading_capital
+            if balance_before_entry is None or balance_before_entry <= 0:
+                balance_before_entry = old_cap
+
+            new_cap = old_cap + trade_pnl
+            if not self.paper:
+                others_open = [s for s, t in list(self.active_trades.items())
+                               if s != symbol and isinstance(t, dict)]
+                if not others_open:
+                    time.sleep(1.0)
+                    wallet = self.rest.get_wallet_balance()
+                    if wallet is not None and wallet > 0:
+                        _log("info", "TRADE-CLOSE",
+                             f"[{symbol}] flat: capital re-synced to wallet ${wallet:,.2f} "
+                             f"(fill-based P&L ${trade_pnl:,.2f}; difference = fees/funding)")
+                        new_cap = wallet
+                    else:
+                        _log("warning", "TRADE-CLOSE", f"[{symbol}] wallet balance unavailable; using fill-based capital")
+            with self._capital_lock:
+                self.trading_capital = new_cap
+            self.daily_loss_tracker.update_capital(new_cap)
+            if self.notifier and not self.paper:
+                try:
+                    self.notifier.send_capital_update(old_balance=old_cap, new_balance=new_cap,
+                                                       reason=f"TRADE_CLOSED_{reason}")
+                except Exception as e:
+                    _log_exc("TRADE-CLOSE", f"capital email failed: {e}")
 
             trade["close_reason"] = reason
             trade["close_time"] = datetime.now(timezone.utc).isoformat()
             trade["realized_pnl"] = trade_pnl
             trade["balance_before_entry"] = balance_before_entry
-            if final_balance is not None:
-                trade["balance_at_close"] = final_balance
-            if local_exit_price is not None:
-                trade["exit_price"] = local_exit_price
+            trade["balance_at_close"] = new_cap
+            trade["exit_estimated"] = bool(estimated)
+            if exit_price is not None:
+                trade["exit_price"] = float(exit_price)
 
             if reason in ("TAKE_PROFIT", "ST_EXIT"):
-                tp = local_exit_price or trade.get("take_profit")
-                trade["exit_price"] = tp
                 self.tp_events.append({
                     "time": datetime.now(timezone.utc).isoformat(),
                     "symbol": symbol, "entry": entry,
-                    "take_profit": tp, "direction": direction,
+                    "take_profit": exit_price or trade.get("take_profit"), "direction": direction,
                     "realized_pnl": trade_pnl, "reason": reason,
                     "balance_before_entry": balance_before_entry,
-                    "balance_at_close": final_balance,
+                    "balance_at_close": new_cap,
                 })
             else:
-                sl = local_exit_price or trade["stop_loss"]
-                trade["exit_price"] = sl
                 self.sl_events.append({
                     "time": datetime.now(timezone.utc).isoformat(),
                     "symbol": symbol, "entry": entry,
-                    "stop_loss": sl, "direction": direction,
+                    "stop_loss": exit_price or trade.get("stop_loss"), "direction": direction,
                     "realized_pnl": trade_pnl,
                     "balance_before_entry": balance_before_entry,
-                    "balance_at_close": final_balance,
+                    "balance_at_close": new_cap,
                 })
 
             self.daily_loss_tracker.update_with_realized_pnl(trade_pnl)
-
-            with self._capital_lock:
-                limit = self.trading_capital * self.daily_loss_limit_pct
             _log("info", "TRADE-CLOSE",
                  f"Trade Closed: {symbol} {direction} | Reason: {reason} | "
-                 f"Exit Price: {smart_fmt(local_exit_price) if local_exit_price else 'N/A'} | "
-                 f"Size: {size} | "
-                 f"Trade PnL: ${trade_pnl:.2f} | "
-                 f"Daily Loss Total: ${self.daily_loss_tracker.daily_loss_usd:.2f} | "
-                 f"Daily Loss Limit: ${limit:.2f}")
+                 f"Exit: {smart_fmt(exit_price) if exit_price else 'N/A'}"
+                 f"{' (ESTIMATED)' if estimated else ''} | Size: {size} x lot {lot} | "
+                 f"Trade PnL: ${trade_pnl:.2f} | {self.daily_loss_tracker.status()}")
 
             if self.notifier:
                 try:
@@ -3563,11 +4114,8 @@ class TradingBot:
                         ep = trade.get("exit_price", entry)
                         self.notifier.send_supertrend_exit(
                             symbol=symbol, direction=direction, entry=entry,
-                            exit_price=ep if ep else entry,
-                            realized_pnl=trade_pnl,
-                            timeframe=self.timeframe,
-                            mode="PAPER" if self.paper else "LIVE",
-                        )
+                            exit_price=ep if ep else entry, realized_pnl=trade_pnl,
+                            timeframe=self.timeframe, mode="PAPER" if self.paper else "LIVE")
                     else:
                         trade_copy = trade.copy()
                         trade_copy["symbol"] = symbol
@@ -3575,43 +4123,87 @@ class TradingBot:
                 except Exception as e:
                     _log_exc("TRADE-CLOSE", f"Notifier error while closing {symbol} (trade still closed correctly): {e}")
         except Exception as e:
-            _log_exc("TRADE-CLOSE", f"Unexpected error while closing {symbol} - attempting cleanup anyway: {e}")
+            _log_exc("TRADE-CLOSE", f"Error while booking closed trade {symbol}: {e}")
         finally:
             self._cleanup_trade(symbol)
             self._start_post_exit_cooldown(symbol)
+
+    def _finalize_external_close(self, symbol: str, trade: dict) -> None:
+        """The exchange is flat but we still hold a record: bracket TP/SL fired (or manual close)."""
+        with self._trade_lock:
+            if self.active_trades.get(symbol) is not trade or trade.get("_closing"):
+                return
+            trade["_closing"] = True
+        try:
+            direction = trade.get("direction", "SHORT")
+            tp = float(trade.get("take_profit") or 0.0)
+            xsl = float(trade.get("exchange_sl") or 0.0)
+            fc = self._forming_candle.get(symbol)
+            last_closed = None
+            store = self.candle_store.get(symbol)
+            if store:
+                last_closed = store[-1]
+            ref = fc or last_closed
+            reason, px = "EXCHANGE_CLOSED", self._last_price(symbol)
+            if ref:
+                if direction == "SHORT":
+                    if tp > 0 and ref["low"] <= tp and not trade.get("st_mode"):
+                        reason, px = "TAKE_PROFIT", tp
+                    elif xsl > 0 and ref["high"] >= xsl:
+                        reason, px = "STOP_LOSS", xsl
+                else:
+                    if tp > 0 and ref["high"] >= tp and not trade.get("st_mode"):
+                        reason, px = "TAKE_PROFIT", tp
+                    elif xsl > 0 and ref["low"] <= xsl:
+                        reason, px = "STOP_LOSS", xsl
+            self._critical_alert(
+                f"EXT_CLOSE_{symbol}",
+                f"{symbol} {direction} closed on the exchange (bracket/manual)",
+                f"The exchange position is flat but the bot still tracked it. Inferred reason: {reason}. "
+                f"Exit price is an ESTIMATE ({smart_fmt(px)}) - check the Delta fill history for the "
+                f"exact P&L. Local record finalised.")
+            self.rest.cancel_bracket_tp(trade["product_id"]) if trade.get("product_id") else None
+            self._finalize_closed_trade(symbol, trade, reason, px, estimated=True)
+        finally:
+            with self._trade_lock:
+                trade.pop("_closing", None)
 
     def _cleanup_trade(self, symbol: str) -> None:
         with self._trade_lock:
             self.active_trades.pop(symbol, None)
         self._log("info", "CLEANUP", f"Trade record removed for {symbol}")
+        self._save_state()
 
     def _start_post_exit_cooldown(self, symbol: str) -> None:
         self._post_exit_cooldown[symbol] = POST_EXIT_COOLDOWN_CANDLES
+        # the candle during which the exit happened never counts towards the cooldown
+        self._cooldown_start_time[symbol] = int(self._last_closed_time.get(symbol, 0))
         self._log(
             "info", "COOLDOWN",
             f"[{symbol}] Post-exit cooldown STARTED - will skip strategy evaluation "
-            f"for the next {POST_EXIT_COOLDOWN_CANDLES} complete closed candle(s)."
+            f"for the next {POST_EXIT_COOLDOWN_CANDLES} complete closed candle(s) after the exit candle."
         )
+        self._save_state()
 
-    def _tick_post_exit_cooldown(self, symbol: str) -> None:
-        remaining = self._post_exit_cooldown.get(symbol)
-        if remaining is None:
-            return
+    def _tick_post_exit_cooldown(self, symbol: str, candle_time: int) -> bool:
+        """Advance the cooldown for one closed candle. Returns True when evaluation of THIS
+        candle must be skipped. The exit candle itself never counts; the next
+        POST_EXIT_COOLDOWN_CANDLES closed candles are skipped, then trading resumes."""
+        remaining = self._post_exit_cooldown.get(symbol, 0)
+        if remaining <= 0:
+            return False
+        if candle_time <= self._cooldown_start_time.get(symbol, 0):
+            return True
         remaining -= 1
+        self._post_exit_cooldown[symbol] = max(0, remaining)
         if remaining > 0:
-            self._post_exit_cooldown[symbol] = remaining
-            self._log(
-                "info", "COOLDOWN",
-                f"[{symbol}] Post-exit cooldown WAITING - {remaining} more closed "
-                f"candle(s) required before strategy evaluation resumes."
-            )
+            self._log("info", "COOLDOWN",
+                      f"[{symbol}] Post-exit cooldown WAITING - {remaining} more closed candle(s) "
+                      f"to skip after this one.")
         else:
-            self._post_exit_cooldown.pop(symbol, None)
-            self._log(
-                "info", "COOLDOWN",
-                f"[{symbol}] Post-exit cooldown COMPLETE - strategy evaluation will "
-                f"resume on the next closed candle."
-            )
+            self._log("info", "COOLDOWN",
+                      f"[{symbol}] Post-exit cooldown COMPLETE - evaluation resumes on the next closed candle.")
+        return True
 
     def _check_supertrend_conditions(self, symbol: str, closed_candles: List[dict]) -> None:
         trade = self.active_trades.get(symbol)
@@ -3638,10 +4230,22 @@ class TradingBot:
                 trade["st_mode"] = True
                 trade["st_confirmed_at"] = datetime.now(timezone.utc).isoformat()
 
-                if not self.paper and not trade.get("local_exit_only", False):
+                if not self.paper:
                     pid = trade.get("product_id")
-                    if pid:
+                    if pid and not trade.get("local_exit_only", False):
+                        # The fixed TP leaves; the protective STOP-LOSS must NOT. The exchange
+                        # cancels TP+SL together, so re-arm an SL-only bracket right away.
                         self.rest.cancel_bracket_tp(pid)
+                        trade["protected"] = False
+                        trade["bracket_tp_ok"] = False
+                    if not trade.get("protected", False):
+                        if not self._ensure_protection(symbol, trade):
+                            self._critical_alert(
+                                f"ST_NO_SL_{symbol}",
+                                f"{symbol} SuperTrend mode: stop-loss NOT armed on exchange",
+                                "The exchange SL could not be re-armed after the TP was cancelled. "
+                                "The reconcile loop retries every "
+                                f"{RECONCILE_INTERVAL}s; check the position manually.")
 
                 trend_label = "STRONG DOWN TREND" if direction == "SHORT" else "STRONG UP TREND"
                 print()
@@ -3651,9 +4255,11 @@ class TradingBot:
                 print(f"    ST(14,2) val : {smart_fmt(st1_val) if st1_val else 'N/A'}")
                 print(f"    ST(21,1) val : {smart_fmt(st2_val) if st2_val else 'N/A'}")
                 print(f"    TP CHANGED -> Will exit when BOTH SuperTrends reverse direction")
+                print(f"    Exchange emergency SL stays armed at {smart_fmt(trade.get('exchange_sl'))}")
                 print()
 
                 _log("info", "ST-CONFIRM", f"[{symbol}] {direction} trade - Both SuperTrends confirmed.")
+                self._save_state()
 
                 if self.notifier:
                     self.notifier.send_supertrend_strong(
@@ -3738,6 +4344,7 @@ class TradingBot:
             self._last_closed_time[sym] = 0
             self._candle_locks[sym] = threading.Lock()
             self._post_exit_cooldown[sym] = 0
+            self._cooldown_start_time[sym] = 0
 
         if not self.paper:
             for sym in self.symbols:
@@ -3750,6 +4357,12 @@ class TradingBot:
         self._log("info", "STARTUP", "STEP  5/15: Fetching historical OHLCV data for all symbols...")
         self._log("info", "STARTUP", "STEP  6/15: Storing historical closed candles...")
         self._fetch_historical_candles()
+
+        # Restart recovery: restore persisted trade/strategy state, then reconcile with the
+        # exchange BEFORE any live candle can trigger a trade.
+        self._load_state()
+        if not self.paper:
+            self._startup_reconcile()
 
         self._log("info", "STARTUP", "STEP  7/15: Running initial Support/Resistance detection on historical data...")
         # Historical seeding can discover many levels. Suppress individual event
@@ -3835,6 +4448,7 @@ class TradingBot:
 
         self._log("info", "STARTUP", "STEP 15/15: Starting watchdog and background health monitoring...")
         self._start_watchdog()
+        self._start_reconcile_thread()
 
         self._log("info", "STARTUP", "Startup sequence complete - bot is fully operational.")
 
@@ -3844,8 +4458,17 @@ class TradingBot:
         self._watchdog_stop.set()
         if self._watchdog_thread and self._watchdog_thread.is_alive():
             self._watchdog_thread.join(timeout=5.0)
+        if self._reconcile_thread and self._reconcile_thread.is_alive():
+            self._reconcile_thread.join(timeout=5.0)
         if self.ws_manager:
             self.ws_manager.stop()
+        self._save_state()
+        open_live = [s for s, t in self.active_trades.items() if isinstance(t, dict) and not self.paper]
+        if open_live:
+            self._log("warning", "BOT",
+                      f"Bot stopped with OPEN positions {open_live}. They are NOT closed; their "
+                      f"exchange-side stop-loss/TP stay armed. State saved to {self.state_file} "
+                      f"for reconciliation on the next start.")
         self._log("info", "BOT", "Bot stopped.")
 
     def _fetch_historical_candles(self) -> None:
@@ -4182,6 +4805,41 @@ class TradingBot:
             _log_exc("PIPELINE", f"[{symbol}] error normalizing incoming candle: {e}")
             return None
 
+    def _verify_closed_candle(self, symbol: str, candle: dict) -> dict:
+        """A candle assembled from WebSocket ticks may be missing its final updates. Once the
+        next candle has started the exchange's REST copy of the closed candle is final, so it
+        replaces the WS copy. If REST cannot confirm it, the WS copy is used and flagged."""
+        if not REST_VERIFY_CLOSED_CANDLES:
+            return candle
+        secs = self._tf.secs
+        t0 = int(candle["time"])
+        for attempt in range(REST_CANDLE_VERIFY_ATTEMPTS):
+            try:
+                rows = self.rest.get_candles_range(symbol, self.api_resolution, t0, t0 + secs)
+            except Exception as e:
+                _log_exc("PIPELINE", f"[{symbol}] REST candle verification raised: {e}")
+                rows = []
+            for r in rows:
+                if int(r["time"]) == t0 and validate_candle(r, symbol):
+                    diff = [k for k in ("open", "high", "low", "close")
+                            if abs(float(r[k]) - float(candle[k])) > 1e-12 * max(1.0, abs(float(r[k])))]
+                    if diff or abs(float(r.get("volume", 0)) - float(candle.get("volume", 0))) > 1e-9:
+                        self._log("warning", "PIPELINE",
+                                  f"[{symbol}] closed candle t={t0}: WS copy differed from REST ({diff or 'volume'}) "
+                                  f"- using the REST (final) candle. WS C={smart_fmt(candle['close'])} "
+                                  f"REST C={smart_fmt(r['close'])}")
+                    out = dict(r)
+                    out["verified"] = True
+                    return out
+            if attempt + 1 < REST_CANDLE_VERIFY_ATTEMPTS:
+                time.sleep(1.0 * (attempt + 1))
+        self._log("warning", "PIPELINE",
+                  f"[{symbol}] could not confirm closed candle t={t0} via REST - using the "
+                  f"WebSocket copy (unverified).")
+        out = dict(candle)
+        out["verified"] = False
+        return out
+
     def process_candle(self, symbol: str, raw_candle: dict) -> None:
         store = self.candle_store.get(symbol)
         if store is None:
@@ -4200,6 +4858,7 @@ class TradingBot:
         closed_for_processing: Optional[dict] = None
         new_forming: Optional[dict] = None
         gap_detected = False
+        initial_gap = False
 
         with lock:
             last_closed_time = self._last_closed_time.get(symbol, 0)
@@ -4216,13 +4875,13 @@ class TradingBot:
             if forming is None:
                 self._forming_candle[symbol] = normalized
                 self._log("info", "PIPELINE", f"[{symbol}] Forming candle initialized | t={normalized['time']}")
-                return
-
-            if normalized["time"] < forming["time"]:
+                # candles between the last stored one and this first live one are missing
+                initial_gap = (last_closed_time > 0
+                               and normalized["time"] - last_closed_time > self._tf.secs)
+            elif normalized["time"] < forming["time"]:
                 self._log("warning", "PIPELINE", f"[{symbol}] ignoring stale candle t={normalized['time']} (< forming t={forming['time']})")
                 return
-
-            if normalized["time"] == forming["time"]:
+            elif normalized["time"] == forming["time"]:
                 self._forming_candle[symbol] = normalized
                 same_time_update = True
                 self._log("debug", "PIPELINE", f"[{symbol}] Forming candle updated | t={normalized['time']} close={smart_fmt(normalized['close'])}")
@@ -4235,14 +4894,29 @@ class TradingBot:
                           f"[{symbol}] New candle timestamp received (t={normalized['time']}) -> "
                           f"previous candle (t={closed_for_processing['time']}) is now CLOSED")
 
+        if initial_gap:
+            self._log("warning", "PIPELINE", f"[{symbol}] gap between stored history and first live candle - repairing synchronously")
+            self._backfill_symbol(symbol)
+            return
+
+        if closed_for_processing is None and not same_time_update:
+            return
+
         if same_time_update:
             self._check_take_profit(symbol, normalized)
             return
 
         if closed_for_processing is not None:
-            self._process_closed_candle(symbol, closed_for_processing, new_forming, source="LIVE")
+            # REST is the source of truth for a finished candle (WS ticks can miss the last update).
+            verified = self._verify_closed_candle(symbol, closed_for_processing)
+            # A closed candle that is followed by a GAP is stale relative to 'now': it may
+            # update stops/state but must never open a trade.
+            self._process_closed_candle(symbol, verified, new_forming,
+                                        source=("BACKFILL" if gap_detected else "LIVE"))
             if gap_detected:
-                self._schedule_backfill(symbol, "candle gap detected in live feed")
+                self._log("warning", "PIPELINE",
+                          f"[{symbol}] candle gap detected in live feed - repairing missing candles synchronously")
+                self._backfill_symbol(symbol)
 
     def _process_closed_candle(self, symbol: str, closed_candle: dict,
                                 new_forming_candle: dict, source: str = "LIVE") -> None:
@@ -4250,6 +4924,27 @@ class TradingBot:
         plock = self._symbol_proc_locks.setdefault(symbol, threading.RLock())
         with plock:
             self._process_closed_candle_locked(symbol, closed_candle, new_forming_candle, source)
+
+    def _evaluation_data_ok(self, symbol: str, store_snapshot: List[dict],
+                             closed_candle: dict, new_forming_candle: Optional[dict]) -> bool:
+        """Strategies index candles[-2..-4] (and 24 candles for volume expansion), so they are only
+        valid on a gap-free series whose forming candle directly follows the closed one."""
+        secs = self._tf.secs
+        if new_forming_candle is None or int(new_forming_candle["time"]) != int(closed_candle["time"]) + secs:
+            self._log("info", "EVAL-SKIP",
+                      f"[{symbol}] strategy evaluation skipped: forming candle is not adjacent to the closed "
+                      f"candle t={closed_candle['time']} (feed gap).")
+            return False
+        need = (VOL_EXP_LOOKBACK + 4) if self.enable_volume_expansion else 5
+        tail = store_snapshot[-need:]
+        for a, b in zip(tail, tail[1:]):
+            if int(b["time"]) - int(a["time"]) != secs:
+                self._log("warning", "EVAL-SKIP",
+                          f"[{symbol}] strategy evaluation skipped: missing candle(s) between "
+                          f"t={a['time']} and t={b['time']}; scheduling backfill.")
+                self._schedule_backfill(symbol, "non-contiguous candle history")
+                return False
+        return True
 
     def _process_closed_candle_locked(self, symbol: str, closed_candle: dict,
                                 new_forming_candle: dict, source: str = "LIVE") -> None:
@@ -4313,11 +5008,15 @@ class TradingBot:
                         elif not st_mode and trade.get("strategy") != Z_STRATEGY_NAME:
                             self._check_stop_loss_on_close(symbol, closed_candle)
 
+            # Cooldown advances once per closed candle; the exit candle itself never counts.
+            cooldown_skip = self._tick_post_exit_cooldown(symbol, int(closed_candle["time"]))
+
             # Existing marked levels are monitored only on completed candles. A retest entry
             # is submitted immediately after the candle closes inside the configured zone.
             if self.enable_false_breakout:
                 self._check_pending_false_breakout(
-                    symbol, closed_candle, allow_entry=(source != "BACKFILL"), closed_candle=True)
+                    symbol, closed_candle,
+                    allow_entry=(source != "BACKFILL" and not cooldown_skip), closed_candle=True)
 
             sr_setup_handled = self._evaluate_sr_breakout_false_breakout(
                 symbol, closed_candle,
@@ -4326,26 +5025,22 @@ class TradingBot:
                     and self._pipeline_ready.is_set()
                     and symbol not in self.active_trades
                     and not self.daily_loss_tracker.is_limit_reached()
-                    and self._post_exit_cooldown.get(symbol, 0) <= 0
+                    and not cooldown_skip
                 ),
                 allow_entry=(
                     source != "BACKFILL"
                     and self._pipeline_ready.is_set()
                     and not self.daily_loss_tracker.is_limit_reached()
-                    and self._post_exit_cooldown.get(symbol, 0) <= 0
+                    and not cooldown_skip
                 ),
             )
 
             if symbol not in self.active_trades:
-                if self._post_exit_cooldown.get(symbol, 0) > 0:
-                    self._tick_post_exit_cooldown(symbol)
-
-                if self._post_exit_cooldown.get(symbol, 0) > 0:
+                if cooldown_skip:
                     self._log(
                         "info", "EVAL-SKIP",
                         f"[{symbol}] strategy evaluation skipped: post-exit cooldown "
-                        f"still active ({self._post_exit_cooldown[symbol]} closed "
-                        f"candle(s) remaining)."
+                        f"({self._post_exit_cooldown.get(symbol, 0)} further closed candle(s) after this one)."
                     )
                 elif source == "BACKFILL":
                     self._log("info", "EVAL-SKIP",
@@ -4358,6 +5053,8 @@ class TradingBot:
                               f"confirmation).")
                 elif self.daily_loss_tracker.is_limit_reached():
                     self._log("info", "EVAL-SKIP", f"[{symbol}] strategy evaluation skipped: daily loss limit reached ({self.daily_loss_tracker.status()})")
+                elif not self._evaluation_data_ok(symbol, store_snapshot, closed_candle, new_forming_candle):
+                    pass   # reason already logged
                 else:
                     candle_list = store_snapshot + [new_forming_candle]
                     self._log("info", "PIPELINE", f"[{symbol}] Strategy evaluation RUNNING on {len(candle_list)} candles (closed + forming)")
@@ -4539,7 +5236,10 @@ class TradingBot:
             trade = self.active_trades.get(symbol)
             if not trade or "_reserved" in trade:
                 return
-            if trade.get("st_mode", False) or trade.get("local_exit_only", False):
+            # Mean-reversion trades have their own exit routine; every other trade
+            # (including recovered positions) uses the candle-close stop.
+            if trade.get("st_mode", False) or (
+                    trade.get("local_exit_only", False) and trade.get("strategy") == Z_STRATEGY_NAME):
                 return
 
             sl = trade["stop_loss"]
@@ -4591,8 +5291,45 @@ class TradingBot:
                 self._log("warning", "SIGNAL", f"risk_per_unit=0 for {symbol} - skip")
                 return
 
+            # v15: a stop on the wrong side of entry is an invalid trade, not a "negative risk".
+            if (direction == "SHORT" and sl <= entry) or (direction == "LONG" and sl >= entry):
+                self._log("warning", "SIGNAL",
+                          f"[{symbol}] {direction} {strategy_name} REJECTED: stop {smart_fmt(sl)} is on the "
+                          f"wrong side of entry {smart_fmt(entry)}")
+                return
+
             local_exit_only = strategy_name == Z_STRATEGY_NAME
             tp = 0.0 if local_exit_only else compute_take_profit(entry, sl, direction)
+
+            # v15: TP is capped at TP_MAX_PCT while the stop is not; reject if that capped reward
+            # is smaller than MIN_ACCEPTABLE_RR x the risk.
+            if not local_exit_only:
+                stop_dist_chk = abs(entry - sl)
+                reward_dist_chk = abs(entry - tp)
+                if reward_dist_chk < stop_dist_chk * MIN_ACCEPTABLE_RR:
+                    self._log("info", "SIGNAL",
+                              f"[{symbol}] {direction} {strategy_name} REJECTED: capped reward "
+                              f"{smart_fmt(reward_dist_chk)} < {MIN_ACCEPTABLE_RR}x stop distance "
+                              f"{smart_fmt(stop_dist_chk)} (R:R {reward_dist_chk / stop_dist_chk:.2f})")
+                    return
+
+            # v15: the same strategy/candle can never signal twice.
+            dedupe_key = (symbol, strategy_name, direction, int(signal_candle.get("time", 0) or 0))
+            now_ts = time.time()
+            with self._trade_lock:
+                for k in [k for k, ts in self._signal_dedupe.items() if now_ts - ts > 86400]:
+                    self._signal_dedupe.pop(k, None)
+                if dedupe_key in self._signal_dedupe:
+                    self._log("info", "SIGNAL", f"[{symbol}] duplicate {strategy_name} signal for candle "
+                                                f"t={dedupe_key[3]} ignored")
+                    return
+                self._signal_dedupe[dedupe_key] = now_ts
+
+            if self.daily_loss_tracker.is_limit_reached():
+                self._log("info", "SIGNAL", f"[{symbol}] {direction} {strategy_name} REJECTED: daily loss limit reached")
+                return
+
+            lot_for_symbol = self._lot_for(symbol)
 
             with self._trade_lock:
                 if len(self.active_trades) >= self.max_trades:
@@ -4647,9 +5384,12 @@ class TradingBot:
                     self.active_trades[symbol] = {"_reserved": True}
 
                 if self.paper:
+                    paper_size, _diag = compute_position_size(
+                        entry, sl, current_capital, self.risk_pct, self.leverage, lot_for_symbol)
                     self.active_trades[symbol] = {
                         "entry": entry, "stop_loss": sl, "take_profit": tp,
-                        "direction": direction, "size": 0,
+                        "direction": direction, "size": paper_size, "size_original": paper_size,
+                        "lot_size": lot_for_symbol,
                         "product_id": self.product_map.get(symbol),
                         "open_time": datetime.now(timezone.utc).isoformat(),
                         "strategy": strategy_name, "rsi": rsi_value,
@@ -4659,6 +5399,7 @@ class TradingBot:
                         "risk_pct_snapshot": self.risk_pct,
                         "risk_usd_snapshot": risk_usd,
                         "local_exit_only": local_exit_only,
+                        "protected": True,
                         "z_score": signal_candle.get("z_score"),
                         "rolling_mean": signal_candle.get("z_mean"),
                         "rolling_std": signal_candle.get("z_std"),
@@ -4684,7 +5425,7 @@ class TradingBot:
             print()
             print(f"  [SIGNAL] {symbol}  {direction_arrow}  [{self.timeframe}] - {strategy_name}{strategy_category}")
             print(f"           Entry       : {smart_fmt(entry)}")
-            print(f"           Stop Loss   : {smart_fmt(sl)} (distance={smart_fmt(stop_dist)}) [CANDLE CLOSE]")
+            print(f"           Stop Loss   : {smart_fmt(sl)} (distance={smart_fmt(stop_dist)}) [CANDLE CLOSE + exchange emergency SL]")
             if local_exit_only:
                 print(f"           Z-score     : {signal_candle.get('z_score', float('nan')):.4f}")
                 print(f"           Rolling Mean: {smart_fmt(signal_candle.get('z_mean', 0.0))}")
@@ -4692,7 +5433,7 @@ class TradingBot:
             else:
                 print(f"           Take Profit : {smart_fmt(tp)} (R:R = 1:{rr_actual:.2f}) [PRICE TOUCH]")
             print(f"           Risk        : ${risk_usd:,.2f} ({self.config['risk_pct']}%)")
-            print(f"           Lot Size    : {self.user_lot_size}")
+            print(f"           Lot Size    : {lot_for_symbol}")
             print(f"           RSI(14)     : {rsi_str}")
             if signal.get("breakout_level"):
                 stars = "*" * (signal.get("level_strength", 0) or 0)
@@ -4715,6 +5456,8 @@ class TradingBot:
 
             if not self.paper:
                 self._execute_trade(symbol, signal)
+            else:
+                self._save_state()
 
             if self.on_signal_callback:
                 try:
@@ -4729,6 +5472,72 @@ class TradingBot:
                 if trade and trade.get("_reserved"):
                     self.active_trades.pop(symbol, None)
 
+    # ================================================================
+    #  ORDER EXECUTION
+    # ================================================================
+    def _resolve_unknown_entry(self, symbol: str, pid: int, direction: str, cid: str):
+        """An entry order timed out with no answer. Decide from the EXCHANGE what happened.
+        Returns ('filled', qty, avg_price) | ('none', 0, None) | ('unverifiable', 0, None)."""
+        want = 1 if direction == "LONG" else -1
+        for _ in range(3):
+            time.sleep(2.0)
+            pos = self.rest.get_position(pid)
+            if pos is None:
+                continue
+            if pos["size"] * want > 0:
+                return "filled", abs(int(pos["size"])), pos.get("entry_price")
+            orders = self.rest.get_open_orders(pid)
+            if orders is None:
+                continue
+            mine = [o for o in orders if o.get("client_order_id") == cid]
+            for o in mine:
+                self.rest.cancel_order(o["id"], pid)
+            if mine:
+                time.sleep(1.0)
+                continue
+            return "none", 0, None
+        return "unverifiable", 0, None
+
+    def _emergency_sl_price(self, trade: dict) -> float:
+        entry = float(trade["entry"])
+        sl = float(trade["stop_loss"])
+        extra = abs(entry - sl) * EMERGENCY_SL_EXTRA_STOP_MULT
+        return sl + extra if trade.get("direction") == "SHORT" else sl - extra
+
+    def _ensure_protection(self, symbol: str, trade: dict) -> bool:
+        """Arm the exchange-side protective bracket (SL always; TP unless SuperTrend/local-exit
+        mode). Returns True only when an exchange stop-loss is confirmed in place."""
+        if self.paper:
+            trade["protected"] = True
+            return True
+        pid = trade.get("product_id")
+        if not pid:
+            trade["protected"] = False
+            return False
+        sl_px = self._emergency_sl_price(trade)
+        tp_px = None
+        if not trade.get("st_mode") and not trade.get("local_exit_only"):
+            tp_px = float(trade.get("take_profit") or 0.0) or None
+        last = None
+        for attempt in range(1, PROTECTION_MAX_ATTEMPTS + 1):
+            ok, res = self.rest.place_bracket(pid, symbol, sl_price=sl_px, tp_price=tp_px)
+            if ok:
+                trade["protected"] = True
+                trade["exchange_sl"] = sl_px
+                trade["bracket_tp_ok"] = bool(tp_px)
+                self._log("info", "PROTECT",
+                          f"[{symbol}] exchange SL armed at {smart_fmt(sl_px)}"
+                          f"{' + TP ' + smart_fmt(tp_px) if tp_px else ''}")
+                return True
+            last = res
+            self._log("warning", "PROTECT", f"[{symbol}] bracket attempt {attempt} failed: {res}")
+            if tp_px and attempt == PROTECTION_MAX_ATTEMPTS - 1:
+                tp_px = None           # a rejected TP must never cost us the stop-loss
+            time.sleep(1.0)
+        trade["protected"] = False
+        self._log("error", "PROTECT", f"[{symbol}] could NOT arm exchange SL: {last}")
+        return False
+
     def _execute_trade(self, symbol: str, signal: dict) -> None:
         try:
             with self._trade_lock:
@@ -4737,9 +5546,8 @@ class TradingBot:
                     return
                 self.active_trades[symbol] = {"_reserved": True}
 
-            account_balance = self.rest.get_usd_balance() or 0.0
+            account_balance = self.rest.get_usd_balance() or 0.0   # AVAILABLE margin
             # Use the capital/risk snapshot captured when this signal was generated.
-            # A later balance refresh must never resize an already-open position.
             capital_snapshot = float(signal.get(
                 "strategy_capital_snapshot",
                 signal.get("strategy_capital", signal.get("trading_capital", 0.0)),
@@ -4757,101 +5565,120 @@ class TradingBot:
 
             entry = signal["entry"]
             sl = signal["stop_loss"]
-            tp = signal["take_profit"]
             direction = signal["direction"]
             pid = self.product_map.get(symbol)
             if not pid:
                 self._cleanup_trade(symbol)
                 return
+            lot = self._lot_for(symbol)
 
             position_size, size_diag = compute_position_size(
                 entry_price=entry, stop_loss_price=sl,
                 account_balance=capital, risk_pct=risk_pct_snapshot,
-                leverage=self.leverage, user_lot_size=self.user_lot_size,
+                leverage=self.leverage, user_lot_size=lot,
             )
-
             if position_size < 1:
                 _log("warning", "TRADE",
                      f"[{symbol}] Position sizing REJECTED - calculated contracts < 1 "
-                     f"(calc_coin_qty={size_diag.get('calc_coin_qty', 0)}, "
-                     f"user_lot_size={self.user_lot_size}). "
+                     f"(calc_coin_qty={size_diag.get('calc_coin_qty', 0)}, lot_size={lot}). "
                      f"Try a smaller lot size or larger capital/risk.")
                 self._cleanup_trade(symbol)
                 return
 
-            balance_before_entry = self.rest.get_usd_balance() or 0.0
-            if balance_before_entry <= 0:
-                balance_before_entry = capital
+            # Never open on top of an existing/unknown exchange position.
+            pos_before = self.rest.get_position(pid)
+            if pos_before is None:
+                self._log("error", "TRADE", f"[{symbol}] cannot read exchange position - entry aborted (fail-safe)")
+                self._cleanup_trade(symbol)
+                return
+            if pos_before["size"] != 0:
+                self._critical_alert(
+                    f"PRE_POS_{symbol}",
+                    f"{symbol}: exchange already holds a position - entry blocked",
+                    f"Exchange size={pos_before['size']} but the bot has no trade record. The reconcile "
+                    f"loop will adopt it with a protective stop. No new order sent.")
+                self._cleanup_trade(symbol)
+                return
+
+            balance_before_entry = capital
             _log("info", "TRADE",
                  f"[{symbol}] Position sizing: contracts={position_size} "
-                 f"(coin_qty={size_diag.get('calc_coin_qty')}, lot_size={self.user_lot_size}) | "
-                 f"Balance snapshot immediately before entry: ${balance_before_entry:,.2f}")
+                 f"(coin_qty={size_diag.get('calc_coin_qty')}, lot_size={lot}) | capital used ${capital:,.2f}")
 
             side = "sell" if direction == "SHORT" else "buy"
-            entry_result = self.rest.place_order(
-                product_id=pid, side=side, size=position_size, order_type="market_order",
-            )
+            cid = self._new_client_id("open")
+            placed = self.rest.place_order_verified(pid, side, position_size, cid,
+                                                    reduce_only=False, symbol=symbol)
+            status = placed["status"]
+            filled, avg_price, oid = 0, None, None
 
-            if not entry_result or "error" in entry_result:
-                self._log("error", "TRADE", f"[{symbol}] order placement failed: {entry_result}")
+            if status == "rejected":
+                self._log("error", "TRADE", f"[{symbol}] order rejected: {placed.get('detail')}")
+                self._cleanup_trade(symbol)
+                return
+            if status == "unknown":
+                outcome, qty, avg = self._resolve_unknown_entry(symbol, pid, direction, cid)
+                if outcome == "none":
+                    self._log("warning", "TRADE", f"[{symbol}] timed-out order confirmed NOT placed - no position")
+                    self._cleanup_trade(symbol)
+                    return
+                if outcome == "unverifiable":
+                    self._critical_alert(
+                        f"UNVERIFIED_{symbol}",
+                        f"{symbol}: entry order outcome could not be verified",
+                        f"client_order_id={cid}. The order may have filled. The reconcile loop will adopt "
+                        f"any resulting position with a protective stop - check the exchange.")
+                    self._cleanup_trade(symbol)
+                    return
+                filled, avg_price = qty, avg
+            else:
+                order = placed["order"]
+                oid = order.get("id")
+                det = self.rest.wait_for_fill_detail(oid, symbol)
+                if not det["complete"]:
+                    self._log("warning", "TRADE",
+                              f"[{symbol}] entry not fully filled (state={det['state']}, filled={det['filled']}"
+                              f"/{position_size}) - cancelling the remainder")
+                    det = self.rest.cancel_and_settle(oid, pid, symbol)
+                filled, avg_price = int(det["filled"]), det["avg_price"]
+
+            # The exchange position is the final authority for what we really hold.
+            pos_after = self.rest.get_position(pid)
+            if pos_after is not None:
+                want = 1 if direction == "LONG" else -1
+                if pos_after["size"] * want > 0:
+                    filled = abs(int(pos_after["size"]))
+                    avg_price = avg_price or pos_after.get("entry_price")
+                elif pos_after["size"] == 0 and filled > 0:
+                    self._log("warning", "TRADE", f"[{symbol}] order reported {filled} filled but exchange is flat - treating as no position")
+                    filled = 0
+            if filled < 1:
+                self._log("error", "TRADE", f"[{symbol}] no fill obtained - no trade recorded (order_id={oid})")
                 self._cleanup_trade(symbol)
                 return
 
-            order_result = entry_result.get("result", {})
-            order_id = order_result.get("id")
-            order_state = order_result.get("state", "")
-
-            if order_state == "rejected" or not order_id:
-                self._log("error", "TRADE", f"[{symbol}] order rejected or missing id: {order_result}")
-                self._cleanup_trade(symbol)
-                return
-
-            filled, actual_filled_size = self.rest.wait_for_fill(order_id, symbol)
-
-            if not filled or actual_filled_size < 1:
-                self._log("error", "TRADE", f"Fill not confirmed for {symbol} - attempting cancel...")
-                self.rest.cancel_order(order_id, pid)
-                self._log("error", "TRADE", f"IMPORTANT: Check {symbol} position manually. order_id={order_id}")
-                self._cleanup_trade(symbol)
-                return
-
-            print(f"  [FILLED] {symbol} {direction} | order_id={order_id} | filled={actual_filled_size} contracts")
+            entry_fill = float(avg_price) if avg_price else float(entry)
+            partial = filled < position_size
+            print(f"  [FILLED] {symbol} {direction} | order_id={oid} | filled={filled}/{position_size} contracts @ {smart_fmt(entry_fill)}")
 
             local_exit_only = bool(signal.get("local_exit_only", False))
-            if local_exit_only:
-                bracket_ok = False
-                self._log("info", "Z-EXIT-MODE",
-                          f"[{symbol}] no exchange TP bracket for mean-reversion trade; Z-score exits before ST mode "
-                          "and shared Supertrend reversal exits after confirmation are managed by the main pipeline.")
-            else:
-                bracket_result = self.rest.place_take_profit_only(product_id=pid, tp_price=tp, symbol=symbol)
-                bracket_ok = bracket_result and "error" not in bracket_result
-                if bracket_ok:
-                    print(f"  [TP BRACKET OK] Take profit bracket placed at {smart_fmt(tp)}")
-                    _log("info", "BRACKET", f"TP bracket placed for {symbol} at {smart_fmt(tp)}")
-                else:
-                    self._log("warning", "BRACKET", f"TP bracket FAILED for {symbol}: {bracket_result} "
-                                                      f"(local candle-close stop loss still protects the position)")
-                self._log("info", "LOCAL-SL", f"Stop loss managed locally for {symbol} at {smart_fmt(sl)} (candle close)")
-
-            signal["executed"] = True
-            signal["size"] = actual_filled_size
-            signal["order_id"] = order_id
-            signal["bracket_tp_ok"] = bracket_ok
+            tp = 0.0 if local_exit_only else compute_take_profit(entry_fill, sl, direction)
 
             trade_record = {
-                "entry": entry, "stop_loss": sl, "take_profit": tp,
-                "direction": direction, "size": actual_filled_size,
-                "product_id": pid, "order_id": order_id,
+                "entry": entry_fill, "stop_loss": sl, "take_profit": tp,
+                "direction": direction, "size": filled, "size_original": filled,
+                "lot_size": lot,
+                "product_id": pid, "order_id": oid, "entry_client_id": cid,
                 "open_time": datetime.now(timezone.utc).isoformat(),
                 "strategy": signal.get("strategy", "UNKNOWN"),
                 "rsi": signal.get("rsi"),
-                "bracket_tp_ok": bracket_ok,
+                "bracket_tp_ok": False, "protected": False,
                 "st_mode": False,
                 "no_rsi": signal.get("no_rsi", False),
                 "balance_before_entry": balance_before_entry,
                 "user_lot_size": self.user_lot_size,
-                # Immutable sizing inputs retained for the lifetime of this open trade.
+                "partial_fill": partial, "requested_size": position_size,
+                "signal_entry": entry,
                 "strategy_capital_snapshot": capital,
                 "risk_pct_snapshot": risk_pct_snapshot,
                 "risk_usd_snapshot": round(capital * risk_pct_snapshot, 2),
@@ -4860,17 +5687,39 @@ class TradingBot:
                 "rolling_mean": signal.get("rolling_mean"),
                 "rolling_std": signal.get("rolling_std"),
             }
-
             with self._trade_lock:
-                self.active_trades[symbol] = trade_record
+                self.active_trades[symbol] = trade_record     # record BEFORE protection
+            self._save_state()
+            if partial:
+                self._log("warning", "TRADE", f"[{symbol}] PARTIAL fill {filled}/{position_size}: tracking and protecting the filled size only")
+
+            signal["executed"] = True
+            signal["size"] = filled
+            signal["order_id"] = oid
+            signal["entry_fill"] = entry_fill
+
+            # Slippage through the stop: the trade is already invalid.
+            if (direction == "SHORT" and sl <= entry_fill) or (direction == "LONG" and sl >= entry_fill):
+                self._critical_alert(f"SLIP_{symbol}", f"{symbol}: fill beyond stop - closing immediately",
+                                     f"fill {smart_fmt(entry_fill)} vs stop {smart_fmt(sl)}")
+                self._close_trade(symbol, trade_record, "STOP_LOSS", exit_price=entry_fill)
+                return
+
+            if not self._ensure_protection(symbol, trade_record):
+                self._critical_alert(
+                    f"NOSL_{symbol}",
+                    f"{symbol}: protective stop could not be placed - closing position",
+                    "An open position must never be left without a stop-loss. Closing now; if that "
+                    "fails the bot keeps retrying and alerting.")
+                self._close_trade(symbol, trade_record, "PROTECTION_FAILED")
+                return
+            signal["bracket_tp_ok"] = trade_record.get("bracket_tp_ok", False)
+            self._save_state()
 
             _log("info", "TRADE",
-                 f"[{symbol}] Trade opened. Strategy capital snapshot=${capital:,.2f} | "
-                 f"Risk snapshot={risk_pct_snapshot * 100:.2f}% "
-                 f"(risk amount~${capital * risk_pct_snapshot:,.2f}) | "
-                 f"balance_before_entry=${balance_before_entry:,.2f} "
-                 f"(used to derive trade PnL on close). These sizing inputs stay fixed "
-                 f"until this position is closed.")
+                 f"[{symbol}] Trade opened. Capital snapshot=${capital:,.2f} | "
+                 f"Risk={risk_pct_snapshot * 100:.2f}% (~${capital * risk_pct_snapshot:,.2f}) | "
+                 f"fill={smart_fmt(entry_fill)} size={filled} lot={lot}")
 
             if self.notifier:
                 try:
@@ -4898,6 +5747,140 @@ class TradingBot:
                                f"Verify the exchange position manually.")
             _log_exc("TRADE", f"[{symbol}] execution error: {exc}")
 
+    # ================================================================
+    #  RECONCILIATION (exchange is the source of truth)
+    # ================================================================
+    def _adopt_orphan_position(self, symbol: str, pos: dict) -> None:
+        size = int(pos["size"])
+        direction = "LONG" if size > 0 else "SHORT"
+        store = self.candle_store.get(symbol)
+        entry = pos.get("entry_price") or self._last_price(symbol)
+        if not entry:
+            return
+        atr = 0.0
+        if store and len(store) > 20:
+            atrs = compute_atr(list(store)[-60:], 14)
+            atr = atrs[-1] if atrs else 0.0
+        dist = ORPHAN_SL_ATR_MULT * atr if atr > 0 else entry * 0.02
+        sl = entry + dist if direction == "SHORT" else entry - dist
+        with self._capital_lock:
+            cap = self.trading_capital
+        record = {
+            "entry": float(entry), "stop_loss": float(sl), "take_profit": 0.0,
+            "direction": direction, "size": abs(size), "size_original": abs(size),
+            "lot_size": self._lot_for(symbol),
+            "product_id": self.product_map.get(symbol),
+            "open_time": datetime.now(timezone.utc).isoformat(),
+            "strategy": RECOVERED_STRATEGY_NAME, "rsi": None, "st_mode": False, "no_rsi": True,
+            "balance_before_entry": cap, "local_exit_only": True, "protected": False,
+            "recovered": True, "flat_strikes": 0,
+        }
+        with self._trade_lock:
+            if symbol in self.active_trades:
+                return
+            self.active_trades[symbol] = record
+        self._critical_alert(
+            f"ORPHAN_{symbol}",
+            f"{symbol}: untracked {direction} position ({abs(size)} contracts) ADOPTED",
+            f"Entry {smart_fmt(entry)}. Protective stop set at {smart_fmt(sl)} "
+            f"({ORPHAN_SL_ATR_MULT}x ATR); it is managed by the candle-close stop and SuperTrend exit "
+            f"only (no TP). Review manually.")
+        if not self._ensure_protection(symbol, record):
+            self._critical_alert(f"ORPHAN_NOSL_{symbol}", f"{symbol}: adopted position has NO exchange stop",
+                                 "Exchange stop placement failed; retrying every reconcile cycle.")
+        self._save_state()
+
+    def _reconcile_positions(self, startup: bool = False) -> bool:
+        """Compare exchange positions with local records. Returns False if the exchange could not be read."""
+        if self.paper:
+            return True
+        positions = self.rest.get_all_positions()
+        if positions is None:
+            self._log("warning", "RECONCILE", "could not read exchange positions this cycle")
+            return False
+        for sym in list(self.symbols):
+            pid = self.product_map.get(sym)
+            p = positions.get(pid)
+            actual = int(p["size"]) if p else 0
+            trade = self.active_trades.get(sym)
+            if trade is not None and trade.get("_reserved"):
+                continue
+            if trade is not None:
+                if trade.get("_closing"):
+                    continue
+                if actual == 0:
+                    age = 1e9
+                    try:
+                        age = time.time() - datetime.fromisoformat(trade["open_time"]).timestamp()
+                    except Exception:
+                        pass
+                    trade["flat_strikes"] = int(trade.get("flat_strikes", 0)) + 1
+                    if startup or (trade["flat_strikes"] >= FLAT_CONFIRM_STRIKES and age >= FLAT_MIN_TRADE_AGE):
+                        self._finalize_external_close(sym, trade)
+                    continue
+                trade["flat_strikes"] = 0
+                if (actual > 0) != (trade.get("direction") == "LONG"):
+                    self._critical_alert(f"RECON_DIR_{sym}", f"{sym}: exchange direction differs from bot record",
+                                         f"exchange size={actual}, bot={trade.get('direction')}. No automatic action.")
+                    continue
+                if abs(actual) != int(trade.get("size", 0)):
+                    self._log("warning", "RECONCILE",
+                              f"[{sym}] size mismatch: exchange={abs(actual)} bot={trade.get('size')} - adopting exchange size")
+                    trade["size"] = abs(actual)
+                    trade["size_original"] = abs(actual) if not trade.get("close_failed") else trade.get("size_original", abs(actual))
+                    trade["protected"] = False     # bracket was sized for the old quantity
+                if not trade.get("protected"):
+                    if not self._ensure_protection(sym, trade):
+                        self._critical_alert(f"UNPROT_{sym}", f"{sym}: position has NO exchange stop-loss",
+                                             "Retrying every reconcile cycle.")
+            elif actual != 0:
+                self._adopt_orphan_position(sym, p)
+        return True
+
+    def _startup_reconcile(self) -> None:
+        self._log("info", "RECOVERY", "Reconciling local state with the exchange before going live...")
+        if not self._reconcile_positions(startup=True):
+            self._critical_alert("RECON_START", "Startup reconciliation could not read exchange positions",
+                                 "The reconcile loop keeps trying. Do not assume the account is flat.")
+        for sym in self.symbols:
+            pid = self.product_map.get(sym)
+            orders = self.rest.get_open_orders(pid) if pid else None
+            for o in (orders or []):
+                if str(o.get("client_order_id", "")).startswith(f"{CLIENT_ID_PREFIX}-open"):
+                    self._log("warning", "RECOVERY", f"[{sym}] cancelling stale entry order {o.get('id')} from a previous run")
+                    self.rest.cancel_order(o["id"], pid)
+        self._save_state()
+
+    def _retry_failed_closes(self) -> None:
+        for sym, t in list(self.active_trades.items()):
+            if isinstance(t, dict) and t.get("close_failed") and not t.get("_closing"):
+                self._close_trade(sym, t, t.get("close_pending_reason", "RETRY_CLOSE"),
+                                  t.get("close_exit_hint"))
+
+    def _start_reconcile_thread(self) -> None:
+        if self.paper:
+            return
+        self._reconcile_thread = threading.Thread(
+            target=self._reconcile_loop, daemon=True, name="Reconcile")
+        self._reconcile_thread.start()
+        self._log("info", "RECONCILE", f"Exchange reconciliation loop started (every {RECONCILE_INTERVAL}s)")
+
+    def _reconcile_loop(self) -> None:
+        while not self._watchdog_stop.is_set():
+            for _ in range(RECONCILE_INTERVAL):
+                if self._watchdog_stop.is_set():
+                    return
+                time.sleep(1)
+            try:
+                self._reconcile_positions()
+                self._retry_failed_closes()
+                self._save_state()
+            except Exception as e:
+                _log_exc("RECONCILE", f"reconcile cycle failed (loop continues): {e}")
+
+    # ================================================================
+    #  WATCHDOG
+    # ================================================================
     def _start_watchdog(self) -> None:
         self._watchdog_stop.clear()
         self._watchdog_thread = threading.Thread(
@@ -4942,6 +5925,18 @@ class TradingBot:
                 "since the watchdog is only started after pipeline readiness "
                 "is confirmed. Investigate the startup sequence."
             )
+
+        # v15: trade-protection health
+        for sym, t in list(self.active_trades.items()):
+            if not isinstance(t, dict) or t.get("_reserved"):
+                continue
+            if t.get("close_failed"):
+                current_issues[f"CLOSE_FAILED_{sym}"] = (
+                    f"[{sym}] exchange close has failed {t.get('close_attempts', 0)} time(s); "
+                    f"the position is still open and being retried.")
+            if not self.paper and not t.get("protected"):
+                current_issues[f"NO_SL_{sym}"] = (
+                    f"[{sym}] open position has no confirmed exchange stop-loss.")
 
         ws_state = self.ws_manager.get_state() if self.ws_manager else "unknown"
         ws_down = ws_state in ("disconnected", "reconnecting")
@@ -5193,9 +6188,9 @@ class TradingBot:
     def _print_banner(self) -> None:
         print()
         print("+========================================================+")
-        print("|   DELTA EXCHANGE INDIA - TRADING BOT  v14.9 (FIXED)     |")
-        print("|   Position sizing uses user-provided lot/contract size. |")
-        print("|   Volume Expansion now requires a confirmation candle.  |")
+        print("|   DELTA EXCHANGE INDIA - TRADING BOT  v15.0 (HARDENED)  |")
+        print("|   Idempotent orders | reduce-only exits | exchange SL   |")
+        print("|   Restart reconciliation | REST-verified candles        |")
         print("+========================================================+")
         print()
 
@@ -5213,11 +6208,13 @@ class TradingBot:
         if self.enable_mean_reversion:
             print(f"  Mean Rev. cap     : ${self.trading_capital * mr_pct / 100:,.2f} ({mr_pct:.1f}%)")
         print(f"  Risk / trade      : {self.config['risk_pct']}% of each strategy allocation")
-        print(f"  Lot / contract    : {self.user_lot_size} (user-provided)")
+        print(f"  Lot / contract    : {self.user_lot_size} (fallback; exchange contract value used per symbol when known)")
         print(f"  Take-Profit (def) : {TP_RR_RATIO:.1f}:1 (triggers on PRICE TOUCH)")
         print(f"  Take-Profit (ST)  : Both SuperTrends reverse direction")
-        print(f"  Stop Loss         : Triggers on CANDLE CLOSE only (disabled in ST mode)")
-        print(f"  Daily loss cap    : {self.daily_loss_limit_pct * 100:.0f}%  =  ~${daily_limit_usd:,.2f} USD")
+        print(f"  Stop Loss         : CANDLE CLOSE (disabled in ST mode) + exchange emergency SL "
+              f"{EMERGENCY_SL_EXTRA_STOP_MULT:.1f}x stop-distance beyond (always armed)")
+        print(f"  Min reward/risk   : {MIN_ACCEPTABLE_RR:.2f} (after TP cap)")
+        print(f"  Daily loss cap    : {self.daily_loss_limit_pct * 100:.0f}%  =  ~${daily_limit_usd:,.2f} USD (realised + open loss)")
         print(f"  Leverage          : {self.leverage}x")
         print(f"  Max open trades   : {self.max_trades}")
         print(f"  SHORT TRADES      : {'ENABLED' if self.enable_short else 'DISABLED'}")
@@ -5238,37 +6235,26 @@ class TradingBot:
         print(f"  S/R Strength      : ATR(14)-normalised reaction score, minimum {SR_MIN_SCORE:.0f}")
         print(f"  S/R Consolidation : redundant same-zone levels removed, strongest swing kept")
         print(f"  S/R History       : rebuilt from up to {CANDLE_LIMIT} closed candles (startup = live)")
-        print(f"  S/R Breakout Mem  : broken levels are remembered for the confirmation candle")
+        print(f"  Orders            : unique client_order_id, no blind retry, verify-by-id, reduce-only exits")
+        print(f"  Candles           : closed candles confirmed from REST; gaps repaired synchronously")
+        print(f"  Reconciliation    : every {RECONCILE_INTERVAL}s + at startup; state file '{self.state_file}'")
         print(f"  Price Precision   : auto dp via smart_fmt() - supports micro-price alts")
         print(f"  GMAIL             : {'ENABLED' if self.notifier and self.notifier.enabled else 'DISABLED'} (non-blocking async send)")
-        print(f"  Health Watchdog   : ENABLED (checks every {WATCHDOG_CHECK_INTERVAL // 60} min, "
-              f"timeframe-aware WS-liveness vs closed-candle checks, "
-              f"emails on silent failure via GMAIL if enabled, started LAST)")
-        print(f"  Auto Stale-Recover: ENABLED (reconnect + resubscribe + backfill, "
-              f"cooldown {STALE_RECOVERY_COOLDOWN}s, WS-stale threshold "
+        print(f"  Health Watchdog   : ENABLED (checks every {WATCHDOG_CHECK_INTERVAL // 60} min)")
+        print(f"  Auto Stale-Recover: ENABLED (cooldown {STALE_RECOVERY_COOLDOWN}s, WS-stale threshold "
               f"{WS_UPDATE_STALE_SECONDS}s, candle-close grace {CANDLE_CLOSE_GRACE_SECONDS}s)")
         print(f"  Self-Healing      : Per-symbol processing errors auto-reset after "
               f"{SYMBOL_ERROR_RESET_THRESHOLD} consecutive failures")
-        print(f"  WS Diagnostics    : ENABLED (connect/subscribe/message/close all logged; "
-              f"unhandled message types logged, throttled every {UNHANDLED_WS_MSG_LOG_INTERVAL}s per type)")
-        print(f"  Startup Gating    : ENABLED (event-based readiness for WS connect / "
-              f"subscribe-confirm / first-live-data, bounded timeouts as a safety net only)")
-        print(f"  Post-Exit Cooldown: {POST_EXIT_COOLDOWN_CANDLES} complete closed candle(s) "
-              f"per symbol after any trade exit before strategy evaluation resumes")
-        print(f"  PnL Source        : TRADE-ONLY (final_balance - balance_before_entry)")
-        print(f"  PnL Calculation   : realized_pnl = final_balance - balance_before_entry")
-        print(f"  PnL Local         : DISABLED in LIVE mode (no entry/exit local P&L)")
-        print(f"  Capital Source    : DELTA EXCHANGE BALANCE (single source of truth)")
-        print(f"  Capital Refresh   : ONLY after a trade is completely closed")
-        print(f"  Capital Email     : ONE email after trade close (OLD, NEW, DIFFERENCE, PROFIT/LOSS/NO CHANGE)")
-        print(f"  External Flows    : DISABLED (no deposit/withdrawal tracking)")
-        print(f"  Position Sizing   : contracts = int(coin_qty / user_lot_size); "
+        print(f"  Post-Exit Cooldown: {POST_EXIT_COOLDOWN_CANDLES} closed candle(s) AFTER the exit candle")
+        print(f"  PnL Source        : fill-based: (exit fill - entry fill) x contracts x contract value")
+        print(f"  Capital Source    : wallet balance re-sync only when no other trade is open")
+        print(f"  Position Sizing   : contracts = int(coin_qty / symbol lot size); "
               f"rejects if contracts < 1 (no max(1,...) fallback)")
         print(f"  Symbols ({len(self.symbols)}):")
         for sym in self.symbols:
             pid = self.product_map.get(sym, "???")
             tick_sz = self.rest.get_tick_size(sym)
-            print(f"    - {sym:<22} pid={pid}  tick={smart_fmt(tick_sz)}")
+            print(f"    - {sym:<22} pid={pid}  tick={smart_fmt(tick_sz)}  lot={self._lot_for(sym)}")
         print("+--------------------------------------------------------+")
         print()
 
@@ -5429,14 +6415,14 @@ def ask_risk_params() -> Tuple[float, int]:
 
 def ask_daily_loss_limit() -> float:
     _divider("DAILY LOSS LIMIT")
-    print("  Daily loss limit stops trading if cumulative REALIZED trade losses exceed this % of capital.")
-    print("  (Realized PnL is derived from the actual Delta Exchange balance difference of each trade.)")
+    print("  Daily loss limit stops trading if cumulative REALIZED + OPEN trade losses exceed this % of day-start capital.")
+    print("  (Realized PnL is derived from actual exit/entry fills of each trade.)")
     try:
         daily_loss = float(input("  Daily loss limit % (default = 5) : ").strip() or 5)
         daily_loss = max(0.1, min(daily_loss, 50.0))
     except ValueError:
         daily_loss = 5.0
-    print(f"  Daily loss limit : {daily_loss}% of trading capital (based on TRADE-ONLY REALIZED PnL)")
+    print(f"  Daily loss limit : {daily_loss}% of day-start trading capital")
     return daily_loss
 
 
@@ -5444,7 +6430,7 @@ def ask_user_lot_size(symbols: List[str]) -> float:
     _divider("LOT / CONTRACT SIZE")
     print("  Enter the lot/contract size for your selected coin(s).")
     print("  Examples:  0.01 ETH   |   0.001 BTC   |   1 SOL   |   0.1 DOGE")
-    print("  This value is used generically - no coin is hard-coded.")
+    print("  Used as a fallback; the exchange's contract value is used per symbol when available.")
     print()
     if symbols:
         print(f"  Selected symbol(s): {', '.join(symbols)}")
@@ -5512,7 +6498,7 @@ def test_gmail():
 def main() -> None:
     print()
     print("  +========================================================+")
-    print("  |   DELTA EXCHANGE INDIA  -  TRADING BOT  v14.9 (FIXED)   |")
+    print("  |   DELTA EXCHANGE INDIA  -  TRADING BOT  v15.0 (HARDENED)|")
     print("  +========================================================+")
 
     _divider("SETUP")
@@ -5581,7 +6567,7 @@ def main() -> None:
     print(f"  Short Trades      : {'ENABLED' if enable_short else 'DISABLED'}")
     print(f"  Long Trades       : {'ENABLED' if enable_long else 'DISABLED'}")
     print(f"  Symbols           : {raw_symbols if raw_symbols else 'AUTO-SELECT'}")
-    print(f"  Lot / contract    : {user_lot_size}")
+    print(f"  Lot / contract    : {user_lot_size} (fallback; exchange contract value used per symbol when known)")
     print(f"  Leverage          : {leverage}x")
     main_capital = trading_capital * (100.0 - mean_reversion_capital_pct) / 100.0
     mean_reversion_capital = trading_capital * mean_reversion_capital_pct / 100.0
@@ -5595,22 +6581,17 @@ def main() -> None:
         print(f"  Mean Rev. risk    : ~${mean_reversion_capital * risk_pct / 100.0:,.2f}")
     print(f"  Take-Profit (def) : {TP_RR_RATIO:.1f}:1 R:R (triggers on PRICE TOUCH)")
     print(f"  Take-Profit (ST)  : Both SuperTrends reverse")
-    print(f"  Stop Loss         : Triggers on CANDLE CLOSE only")
-    print(f"  Daily loss cap    : {daily_loss_limit_pct}%  =  ~${daily_limit_usd:,.2f}")
+    print(f"  Stop Loss         : CANDLE CLOSE + exchange emergency SL ({EMERGENCY_SL_EXTRA_STOP_MULT:.1f}x stop-distance beyond)")
+    print(f"  Daily loss cap    : {daily_loss_limit_pct}%  =  ~${daily_limit_usd:,.2f} (realised + open loss)")
     print(f"  Max open trades   : {max_trades}")
     print(f"  GMAIL             : {'ENABLED' if notifier and notifier.enabled else 'DISABLED'}")
     print(f"  Fed detector      : {'ENABLED' if fed_config.get('enabled') else 'DISABLED'}")
     print(f"  Tech index        : {'ENABLED' if tech_config.get('enabled') else 'DISABLED'}")
     print(f"  Mean Reversion    : {'ENABLED' if enable_mean_reversion else 'DISABLED'} | lookback={Z_LOOKBACK} | entry |Z|>={Z_ENTRY_THRESHOLD} | mean exit |Z|<={Z_MEAN_EXIT_BAND} | price stop {Z_STOP_MIN_SIGMA}-{Z_STOP_MAX_SIGMA} sigma (fixed at entry) | RSI short>={Z_RSI_UPPER}, long<={Z_RSI_LOWER}")
-    print(f"  Post-Exit Cooldown: {POST_EXIT_COOLDOWN_CANDLES} closed candles per symbol")
-    print(f"  PnL Source        : TRADE-ONLY (final_balance - balance_before_entry)")
-    print(f"  PnL Calculation   : realized_pnl = final_balance - balance_before_entry")
-    print(f"  PnL Local         : DISABLED in LIVE mode (no entry/exit local P&L)")
-    print(f"  Capital Source    : DELTA EXCHANGE BALANCE (single source of truth)")
-    print(f"  Capital Refresh   : ONLY after a trade is completely closed")
-    print(f"  Capital Email     : ONE email after trade close (OLD, NEW, DIFFERENCE, PROFIT/LOSS/NO CHANGE)")
-    print(f"  External Flows    : DISABLED (no deposit/withdrawal tracking)")
-    print(f"  Position Sizing   : contracts = int(coin_qty / user_lot_size); "
+    print(f"  Post-Exit Cooldown: {POST_EXIT_COOLDOWN_CANDLES} closed candles per symbol after the exit candle")
+    print(f"  PnL Source        : fill-based (exit fill - entry fill) x contracts x contract value")
+    print(f"  Capital Source    : wallet re-sync only when no other trade is open")
+    print(f"  Position Sizing   : contracts = int(coin_qty / symbol lot size); "
           f"rejects if contracts < 1 (no max(1,...) fallback)")
     print(f"  RSI Filters       : SHORT >= {RSI_OVERBOUGHT}; LONG {Z_RSI_OVERSOLD_BLOCK} to {RSI_OVERSOLD}; below {Z_RSI_OVERSOLD_BLOCK} blocked")
     print(f"  Volume Expansion  : {'ENABLED' if enable_volume_expansion else 'DISABLED'}")
@@ -5753,6 +6734,8 @@ def main() -> None:
                 for sym, t in bot.active_trades.items():
                     if isinstance(t, dict) and t.get("st_mode"):
                         st_info += f"[{sym}:ST-MODE] "
+                    if isinstance(t, dict) and t.get("close_failed"):
+                        st_info += f"[{sym}:CLOSE-FAILED] "
                 cooldown_info = ""
                 for sym, remaining in bot._post_exit_cooldown.items():
                     if remaining and remaining > 0:
